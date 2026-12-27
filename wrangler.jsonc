@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "chatapp-api",
+  "main": "src/index.js",
+  "compatibility_date": "2025-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // 公開してよい設定値（秘密情報は secret にする）
+  "vars": {
+    "SENNIN_BASE": "https://sennin-account-api.xianrendesu.workers.dev",
+    "FCM_PROJECT_ID": "YOUR_FIREBASE_PROJECT_ID",
+    "AGORA_APP_ID": "YOUR_AGORA_APP_ID"
+  },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "chatapp-db",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  "r2_buckets": [
+    { "binding": "IMAGES", "bucket_name": "chatapp-images" }
+  ],
+
+  "durable_objects": {
+    "bindings": [{ "name": "USER_HUB", "class_name": "UserHub" }]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["UserHub"] }
+  ],
+
+  // 1時間ごとに期限切れ・孤立データを掃除
+  "triggers": { "crons": ["0 * * * *"] }
+}

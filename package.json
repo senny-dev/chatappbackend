@@ -1,0 +1,19 @@
+{
+  "name": "chatapp-server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate": "wrangler d1 migrations apply chatapp-db --remote",
+    "db:migrate:local": "wrangler d1 migrations apply chatapp-db --local",
+    "test:smoke": "bash scripts/smoke-test.sh"
+  },
+  "dependencies": {
+    "agora-token": "^2.0.4"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "description": "ChatApp backend (Cloudflare Workers + D1 + R2 + Durable Objects)"
+}
