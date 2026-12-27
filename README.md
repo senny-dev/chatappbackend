@@ -4,7 +4,7 @@ ChatApp のバックエンド（Cloudflare Workers）です。Android アプリ�
 
 - API の仕様: [API.md](API.md)（アプリとの契約。変更時はここを先に更新）
 - データベース: D1（`migrations/`）
-- 画像: R2
+- 画像・アイコン: D1（base64 で保存。R2 は使わない）
 - リアルタイム通知: Durable Objects（WebSocket）
 - 通知: FCM（HTTP v1 をサービスアカウントで直接呼び出し）
 
@@ -15,7 +15,7 @@ ChatApp のバックエンド（Cloudflare Workers）です。Android アプリ�
 | 開発 | `wrangler dev`（ローカル） | 手元での確認 |
 | 本番 | `chatapp-api` | アプリが接続する先 |
 
-環境を増やす場合は、`wrangler.jsonc` に `env.staging` を追加し、D1・R2 も別に作ってください。
+環境を増やす場合は、`wrangler.jsonc` に `env.staging` を追加し、D1 も別に作ってください。
 
 ## 初回セットアップ
 
@@ -23,8 +23,7 @@ ChatApp のバックエンド（Cloudflare Workers）です。Android アプリ�
 npm install
 
 npx wrangler d1 create chatapp-db          # 出力された database_id を wrangler.jsonc に貼る
-npx wrangler r2 bucket create chatapp-images
-npm run db:migrate                         # 本番DBにテーブルを作成
+npm run db:migrate                         # 本番DBにテーブルを作成（0001・0002 を適用）
 
 npx wrangler secret put FCM_SERVICE_ACCOUNT   # Firebase のサービスアカウント JSON
 npx wrangler secret put AGORA_APP_CERT

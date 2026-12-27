@@ -15,5 +15,5 @@
   "devDependencies": {
     "wrangler": "^4.0.0"
   },
-  "description": "ChatApp backend (Cloudflare Workers + D1 + R2 + Durable Objects)"
+  "description": "ChatApp backend (Cloudflare Workers + D1 + Durable Objects)"
 }

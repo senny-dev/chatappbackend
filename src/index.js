@@ -4,13 +4,18 @@ import { buildAgoraToken } from "./agora.js";
 
 export { UserHub } from "./hub.js";
 
+const API_VERSION = 2;
 const EVENT_TYPES = new Set(["text", "image", "call", "reaction", "delete"]);
 const PUSH_TYPES = new Set(["invite", "text", "image", "call"]);
+const ALLOWED_MIME = new Set(["image/webp", "image/jpeg"]);
+
 const EVENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DEVICE_TTL_MS = 60 * 24 * 60 * 60 * 1000;
-const ORPHAN_IMAGE_TTL_MS = 24 * 60 * 60 * 1000;
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+
+// base64 の文字数上限（D1 の行サイズ・文の長さに収まるよう低めに設定）
+const MAX_CHAT_IMAGE_B64 = 200_000; // 約150KB
+const MAX_AVATAR_B64 = 40_000;      // 約30KB
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -40,14 +45,15 @@ async function route(req, env, ctx) {
   const m = req.method;
 
   if (p === "/health" && m === "GET") {
-    return json({ ok: true, service: "chatapp-api", apiVersion: 1 });
+    return json({ ok: true, service: "chatapp-api", apiVersion: API_VERSION });
   }
   if (p === "/v1/auth/login" && m === "POST") return login(req, env);
 
   const me = await authenticate(req, env);
   if (!me) return fail(401, "invalid_token", "ログインが必要です");
 
-  if (p === "/v1/me" && m === "GET") return json(me);
+  if (p === "/v1/me" && m === "GET") return json({ uid: me.uid, name: me.name, avatarUpdatedAt: me.avatarUpdatedAt });
+  if (p === "/v1/me/avatar" && m === "PUT") return putAvatar(req, env, me);
   if (p === "/v1/chats" && m === "POST") return createChat(req, env, ctx, me);
   if (p === "/v1/sync" && m === "GET") return sync(url, env, me);
   if (p === "/v1/devices" && m === "PUT") return registerDevice(req, env, me);
@@ -55,16 +61,16 @@ async function route(req, env, ctx) {
   if (p === "/v1/agora/token" && m === "GET") return agoraToken(url, env);
 
   let x;
+  if ((x = p.match(/^\/v1\/users\/([\w-]+)\/avatar$/)) && m === "GET") return getAvatar(x[1], env);
   if ((x = p.match(/^\/v1\/events\/([\w-]+)\/ack$/)) && m === "POST") return ack(x[1], env, me);
   if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/events$/)) && m === "POST") return postEvent(req, x[1], env, ctx, me);
-  if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/events\/([\w-]+)\/image$/))) {
-    if (m === "PUT") return uploadImage(req, x[1], x[2], env, me);
-    if (m === "GET") return downloadImage(x[1], x[2], env, me);
+  if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/events\/([\w-]+)\/image$/)) && m === "GET") {
+    return getChatImage(x[1], x[2], env, me);
   }
   return fail(404, "not_found", "見つかりません");
 }
 
-// ---------- 認証 ----------
+// ---------- 認証・ユーザー ----------
 
 async function login(req, env) {
   const body = await readJson(req);
@@ -107,12 +113,34 @@ async function authenticate(req, env) {
   const h = req.headers.get("Authorization") || "";
   if (!h.startsWith("Bearer ")) return null;
   const row = await env.DB.prepare(
-    `SELECT s.expires_at, u.uid, u.name
+    `SELECT s.expires_at, u.uid, u.name, u.avatar_updated_at
        FROM sessions s JOIN users u ON u.uid = s.uid
       WHERE s.token_hash = ?`
   ).bind(await sha256Hex(h.slice(7))).first();
   if (!row || row.expires_at < Date.now()) return null;
-  return { uid: row.uid, name: row.name };
+  return { uid: row.uid, name: row.name, avatarUpdatedAt: row.avatar_updated_at };
+}
+
+// アイコン：本人が設定。最新の更新時刻を users に持たせ、画像本体は avatars に置く
+async function putAvatar(req, env, me) {
+  const parsed = parseImage(await readJson(req), MAX_AVATAR_B64);
+  if (parsed.error) return fail(400, "invalid_image", parsed.error);
+
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO avatars (uid, mime, data, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT (uid) DO UPDATE SET mime = excluded.mime, data = excluded.data, updated_at = excluded.updated_at`
+    ).bind(me.uid, parsed.value.mime, parsed.value.data, now),
+    env.DB.prepare("UPDATE users SET avatar_updated_at = ? WHERE uid = ?").bind(now, me.uid),
+  ]);
+  return json({ ok: true, updatedAt: now });
+}
+
+async function getAvatar(uid, env) {
+  const row = await env.DB.prepare("SELECT mime, data, updated_at FROM avatars WHERE uid = ?").bind(uid).first();
+  if (!row) return fail(404, "not_found", "アイコンがありません");
+  return json({ mime: row.mime, data: row.data, updatedAt: row.updated_at });
 }
 
 // ---------- チャット ----------
@@ -122,18 +150,26 @@ async function createChat(req, env, ctx, me) {
   const code = String(body?.inviteCode ?? "").trim().toUpperCase();
   if (!code) return fail(400, "invalid_request", "IDを入力してください");
 
-  const partner = await env.DB.prepare("SELECT uid, name FROM users WHERE invite_code = ?").bind(code).first();
+  const partner = await env.DB.prepare(
+    "SELECT uid, name, avatar_updated_at FROM users WHERE invite_code = ?"
+  ).bind(code).first();
   if (!partner) return fail(404, "not_found", "IDが見つかりません");
   if (partner.uid === me.uid) return fail(400, "invalid_request", "自分とはチャットできません");
 
-  // 既存のチャットがあれば再利用（同じ2人で複数作らない）
+  const partnerInfo = {
+    chatId: null,
+    partnerUid: partner.uid,
+    partnerName: partner.name,
+    partnerAvatarAt: partner.avatar_updated_at,
+  };
+
   const existing = await env.DB.prepare(
     `SELECT a.chat_id FROM chat_members a
        JOIN chat_members b ON a.chat_id = b.chat_id
       WHERE a.uid = ? AND b.uid = ? LIMIT 1`
   ).bind(me.uid, partner.uid).first();
   if (existing) {
-    return json({ chatId: existing.chat_id, partnerUid: partner.uid, partnerName: partner.name, created: false });
+    return json({ ...partnerInfo, chatId: existing.chat_id, created: false });
   }
 
   const chatId = crypto.randomUUID();
@@ -147,7 +183,7 @@ async function createChat(req, env, ctx, me) {
   const members = await insertEvent(env, ev);
   publish(env, ctx, members, me.uid, ev, me.name);
 
-  return json({ chatId, partnerUid: partner.uid, partnerName: partner.name, created: true }, 201);
+  return json({ ...partnerInfo, chatId, created: true }, 201);
 }
 
 async function postEvent(req, chatId, env, ctx, me) {
@@ -173,15 +209,16 @@ async function postEvent(req, chatId, env, ctx, me) {
     targetId: str(b.targetId, 64),
     emoji: str(b.emoji, 32),
     action: null,
-    hasImage: b.type === "image",
+    image: null,
   };
 
   if (b.type === "text" && !ev.text) return fail(400, "invalid_request", "本文がありません");
   if (b.type === "call" && !ev.text) return fail(400, "invalid_request", "通話チャンネルがありません");
 
   if (b.type === "image") {
-    const obj = await env.IMAGES.head(imageKey(chatId, b.id));
-    if (!obj) return fail(400, "image_missing", "画像がアップロードされていません");
+    const parsed = parseImage(b.image, MAX_CHAT_IMAGE_B64);
+    if (parsed.error) return fail(400, "invalid_image", parsed.error);
+    ev.image = parsed.value;
   }
 
   if (b.type === "reaction") {
@@ -205,7 +242,7 @@ async function postEvent(req, chatId, env, ctx, me) {
   return json({ ok: true, seq: row.seq }, 201);
 }
 
-// イベント本体と受信者ごとの配送行を、1つのトランザクション（batch）で書き込む
+// イベント・配送行・画像を1つのトランザクション（batch）で書く
 async function insertEvent(env, ev) {
   const now = Date.now();
   const members = (await env.DB.prepare("SELECT uid FROM chat_members WHERE chat_id = ?").bind(ev.chatId).all())
@@ -220,9 +257,10 @@ async function insertEvent(env, ev) {
       ev.id, ev.chatId, ev.senderId, ev.type,
       ev.text ?? null, ev.replyToId ?? null, ev.replyPreview ?? null,
       ev.targetId ?? null, ev.emoji ?? null, ev.action ?? null,
-      ev.hasImage ? 1 : 0, now, now + EVENT_TTL_MS
+      ev.image ? 1 : 0, now, now + EVENT_TTL_MS
     ),
   ];
+
   for (const uid of members) {
     stmts.push(
       env.DB.prepare(
@@ -231,11 +269,20 @@ async function insertEvent(env, ev) {
       ).bind(uid, ev.id, ev.id, uid === ev.senderId ? now : null)
     );
   }
+
+  if (ev.image) {
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO chat_images (event_id, chat_id, mime, data, size_bytes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      ).bind(ev.id, ev.chatId, ev.image.mime, ev.image.data, base64Size(ev.image.data), now)
+    );
+  }
+
   await env.DB.batch(stmts);
   return members;
 }
 
-// 他のメンバーへ、リアルタイム通知（WebSocket）とプッシュ通知（FCM）を送る
 function publish(env, ctx, members, senderId, ev, senderName) {
   const data = {
     title: senderName,
@@ -265,16 +312,25 @@ function pushBody(ev) {
   }
 }
 
+async function getChatImage(chatId, eventId, env, me) {
+  if (!(await isMember(env, chatId, me.uid))) return fail(403, "forbidden", "このチャットに参加していません");
+  const row = await env.DB.prepare(
+    "SELECT mime, data FROM chat_images WHERE event_id = ? AND chat_id = ?"
+  ).bind(eventId, chatId).first();
+  if (!row) return fail(404, "not_found", "画像が見つかりません");
+  return json({ mime: row.mime, data: row.data });
+}
+
 // ---------- 同期・配送 ----------
 
-// 自分宛てのイベントを、カーソル（seq）より後のものだけ返す
 async function sync(url, env, me) {
   const after = Number(url.searchParams.get("after") || 0);
   const limit = Math.min(Number(url.searchParams.get("limit") || 200), 500);
 
   const rows = (await env.DB.prepare(
-    `SELECT r.seq, e.id, e.chat_id, e.sender_id, u.name AS sender_name, e.type, e.text,
-            e.reply_to_id, e.reply_preview, e.target_id, e.emoji, e.action, e.has_image, e.created_at
+    `SELECT r.seq, e.id, e.chat_id, e.sender_id, u.name AS sender_name, u.avatar_updated_at AS sender_avatar_at,
+            e.type, e.text, e.reply_to_id, e.reply_preview, e.target_id, e.emoji, e.action,
+            e.has_image, e.created_at
        FROM event_recipients r
        JOIN events e ON e.id = r.event_id
        JOIN users u ON u.uid = e.sender_id
@@ -303,43 +359,11 @@ async function ack(eventId, env, me) {
 }
 
 async function purge(env, eventId) {
-  const ev = await env.DB.prepare("SELECT chat_id, has_image FROM events WHERE id = ?").bind(eventId).first();
-  if (!ev) return;
-  if (ev.has_image) await env.IMAGES.delete(imageKey(ev.chat_id, eventId));
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM chat_images WHERE event_id = ?").bind(eventId),
     env.DB.prepare("DELETE FROM event_recipients WHERE event_id = ?").bind(eventId),
     env.DB.prepare("DELETE FROM events WHERE id = ?").bind(eventId),
   ]);
-}
-
-// ---------- 画像 ----------
-
-async function uploadImage(req, chatId, eventId, env, me) {
-  if (!(await isMember(env, chatId, me.uid))) return fail(403, "forbidden", "このチャットに参加していません");
-
-  const owner = await env.DB.prepare("SELECT sender_id FROM events WHERE id = ?").bind(eventId).first();
-  if (owner && owner.sender_id !== me.uid) return fail(403, "forbidden", "他人の画像は上書きできません");
-
-  const body = await req.arrayBuffer();
-  if (body.byteLength === 0 || body.byteLength > MAX_IMAGE_BYTES) {
-    return fail(413, "too_large", "画像サイズが不正です（最大5MB）");
-  }
-  await env.IMAGES.put(imageKey(chatId, eventId), body, {
-    httpMetadata: { contentType: "image/jpeg" },
-  });
-  return json({ ok: true, size: body.byteLength }, 201);
-}
-
-async function downloadImage(chatId, eventId, env, me) {
-  if (!(await isMember(env, chatId, me.uid))) return fail(403, "forbidden", "このチャットに参加していません");
-  const obj = await env.IMAGES.get(imageKey(chatId, eventId));
-  if (!obj) return fail(404, "not_found", "画像が見つかりません");
-  return new Response(obj.body, {
-    headers: {
-      "content-type": "image/jpeg",
-      "cache-control": "private, max-age=86400",
-    },
-  });
 }
 
 // ---------- 端末・リアルタイム・通話 ----------
@@ -371,20 +395,11 @@ function agoraToken(url, env) {
 async function cleanup(env) {
   const now = Date.now();
 
-  // 期限切れイベント（受信されなかったもの）を削除
+  // 期限切れイベント（受信されなかったもの）と、その画像を削除
   for (let round = 0; round < 10; round++) {
     const rows = (await env.DB.prepare("SELECT id FROM events WHERE expires_at < ? LIMIT 200").bind(now).all()).results;
     if (rows.length === 0) break;
     for (const r of rows) await purge(env, r.id);
-  }
-
-  // 投稿されなかった画像（孤立したR2オブジェクト）を削除
-  const listed = await env.IMAGES.list({ prefix: "chats/", limit: 500 });
-  for (const obj of listed.objects) {
-    if (now - obj.uploaded.getTime() < ORPHAN_IMAGE_TTL_MS) continue;
-    const eventId = obj.key.split("/").pop();
-    const exists = await env.DB.prepare("SELECT 1 FROM events WHERE id = ?").bind(eventId).first();
-    if (!exists) await env.IMAGES.delete(obj.key);
   }
 
   await env.DB.batch([
@@ -394,6 +409,22 @@ async function cleanup(env) {
 }
 
 // ---------- 共通処理 ----------
+
+// base64 の検証と上限チェック。成功なら { value: { mime, data } }
+function parseImage(img, maxB64) {
+  if (!img || typeof img !== "object") return { error: "画像データがありません" };
+  if (!ALLOWED_MIME.has(img.mime)) return { error: "画像の形式は webp か jpeg のみです" };
+  const data = img.data;
+  if (typeof data !== "string" || data.length === 0 || data.length > maxB64) {
+    return { error: "画像サイズが上限を超えています" };
+  }
+  if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) {
+    return { error: "base64 の形式が不正です" };
+  }
+  return { value: { mime: img.mime, data } };
+}
+
+const base64Size = (b64) => Math.floor((b64.length * 3) / 4) - (b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0);
 
 async function notifyHub(env, uid) {
   const stub = env.USER_HUB.get(env.USER_HUB.idFromName(uid));
@@ -422,6 +453,7 @@ function toDto(r) {
     chatId: r.chat_id,
     senderId: r.sender_id,
     senderName: r.sender_name,
+    senderAvatarAt: r.sender_avatar_at,
     type: r.type,
     text: r.text,
     replyToId: r.reply_to_id,
@@ -434,7 +466,6 @@ function toDto(r) {
   };
 }
 
-const imageKey = (chatId, eventId) => `chats/${chatId}/${eventId}`;
 const str = (v, max) => (typeof v === "string" && v.length > 0 ? v.slice(0, max) : null);
 
 async function readJson(req) {

@@ -1,22 +1,33 @@
-# ChatApp API 仕様（apiVersion 1）
+# ChatApp API 仕様（apiVersion 2）
 
-アプリ（クライアント）とサーバーの間の契約です。サーバーを変更するときは、この仕様を先に更新してください。
+アプリとサーバーの間の契約です。サーバーを変えるときは、先にこの仕様を更新してください。
 
 - ベースURL: `https://chatapp-api.<subdomain>.workers.dev`（環境ごとに変わる）
 - 認証: `Authorization: Bearer <sessionToken>`（`/health` と `/v1/auth/login` 以外）
 - 形式: JSON（UTF-8）。エラーは `{ "error": "<コード>", "error_description": "<説明>" }`
 - 時刻: ミリ秒の Unix time
+- 画像: **base64 文字列で送受信し、D1 に保存**（R2 は使わない）
+
+## 画像の仕様
+
+| 種類 | 形式 | 上限（base64の文字数） | 端末側の目安 |
+|---|---|---|---|
+| チャット画像 | `image/webp` または `image/jpeg` | 200,000（約150KB） | 長辺1024px、約110KB以下に圧縮 |
+| アイコン | `image/webp` または `image/jpeg` | 40,000（約30KB） | 長辺256px、約28KB以下に圧縮 |
+
+- 形式: `{ "mime": "image/webp", "data": "<base64>" }`（`data` に `data:` 接頭辞は付けない）
+- 上限を超えると `400 invalid_image`。
+- 画像は送信イベントと同じトランザクションで保存するため、イベントだけ残って画像がないことはありません。
 
 ## 共通
 
 | メソッド | パス | 認証 | 説明 |
 |---|---|---|---|
-| GET | `/health` | 不要 | 稼働確認。`{ ok, service, apiVersion }` |
+| GET | `/health` | 不要 | `{ ok, service, apiVersion }` |
 
 ## 認証・ユーザー
 
 ### POST `/v1/auth/login`
-仙人アカウントのアクセストークンで、チャット用のセッションを発行します。
 ```json
 // request
 { "senninAccessToken": "sat_..." }
@@ -26,11 +37,24 @@
 
 ### GET `/v1/me`
 ```json
-{ "uid": "<sub>", "name": "..." }
+{ "uid": "<sub>", "name": "...", "avatarUpdatedAt": 1767000000000 }
 ```
 
+### PUT `/v1/me/avatar`
+```json
+// request
+{ "mime": "image/webp", "data": "<base64>" }
+// response 200
+{ "ok": true, "updatedAt": 1767000000000 }
+```
+
+### GET `/v1/users/{uid}/avatar`
+```json
+{ "mime": "image/webp", "data": "<base64>", "updatedAt": 1767000000000 }
+```
+アイコン未設定なら `404`。
+
 ### PUT `/v1/devices`
-FCMトークンを登録します。
 ```json
 { "fcmToken": "..." }
 ```
@@ -38,21 +62,22 @@ FCMトークンを登録します。
 ## チャット
 
 ### POST `/v1/chats`
-相手の招待IDでチャットを作成します。既にあれば既存のものを返します。
+相手の招待IDでチャットを作成します。既にあれば既存のものを返します（`created: false`）。
 ```json
 // request
 { "inviteCode": "ABCD2345" }
 // response 201（新規）/ 200（既存）
-{ "chatId": "<uuid>", "partnerUid": "...", "partnerName": "...", "created": true }
+{ "chatId": "<uuid>", "partnerUid": "...", "partnerName": "...", "partnerAvatarAt": 1767000000000, "created": true }
 ```
+`partnerAvatarAt` が端末に保存済みの値と違えば、`/v1/users/{partnerUid}/avatar` で取り直してください。
 
 ### POST `/v1/chats/{chatId}/events`
-メッセージ・リアクション・削除・通話を送信します。`id` は端末で生成したUUIDで、再送しても二重登録されません。
+メッセージ・画像・リアクション・削除・通話を送信します。`id` は端末で生成したUUIDで、再送しても二重登録されません。
 ```json
 // text
 { "id": "<uuid>", "type": "text", "text": "こんにちは", "replyToId": null, "replyPreview": null }
-// image（先に PUT で画像をアップロードしておく）
-{ "id": "<uuid>", "type": "image" }
+// image
+{ "id": "<uuid>", "type": "image", "image": { "mime": "image/webp", "data": "<base64>" } }
 // reaction
 { "id": "<uuid>", "type": "reaction", "targetId": "<messageId>", "emoji": "👍", "action": "add" }
 // delete（自分のメッセージのみ）
@@ -65,11 +90,11 @@ FCMトークンを登録します。
 - `type` は `text` `image` `call` `reaction` `delete` のいずれか。
 - 同じ `id` を再送すると `{ "ok": true, "seq": ..., "replayed": true }` が返ります。
 
-### PUT `/v1/chats/{chatId}/events/{eventId}/image`
-JPEG のバイナリを送ります（`Content-Type: image/jpeg`、最大5MB）。送信者本人のみ。
-
 ### GET `/v1/chats/{chatId}/events/{eventId}/image`
-JPEG のバイナリを返します。チャットのメンバーのみ。
+チャット画像を返します。メンバーのみ。
+```json
+{ "mime": "image/webp", "data": "<base64>" }
+```
 
 ## 同期
 
@@ -79,8 +104,9 @@ JPEG のバイナリを返します。チャットのメンバーのみ。
 {
   "events": [
     { "seq": 124, "id": "...", "chatId": "...", "senderId": "...", "senderName": "...",
-      "type": "text", "text": "...", "replyToId": null, "replyPreview": null,
-      "targetId": null, "emoji": null, "action": null, "hasImage": false, "createdAt": 1767000000000 }
+      "senderAvatarAt": 1767000000000,
+      "type": "image", "text": null, "replyToId": null, "replyPreview": null,
+      "targetId": null, "emoji": null, "action": null, "hasImage": true, "createdAt": 1767000000000 }
   ],
   "cursor": 124,
   "hasMore": false
@@ -88,9 +114,10 @@ JPEG のバイナリを返します。チャットのメンバーのみ。
 ```
 - クライアントは `cursor` を保存し、次回の `after` に使います。
 - 自分が送ったイベントは `events` には含まれません（`cursor` は進みます）。
+- `senderAvatarAt` は送信者のアイコンの更新時刻です。端末の値と違えば、アイコンを取り直してください。
 
 ### POST `/v1/events/{eventId}/ack`
-受け取ったことを通知します。受信者全員が ack すると、サーバーからイベントと画像を削除します。
+受け取ったことを通知します。受信者全員が ack すると、イベントと画像をサーバーから削除します。
 
 ### GET `/v1/ws`（WebSocket）
 接続中に新着があると、テキスト `sync` を送ります。受け取ったら `/v1/sync` を呼んでください。
@@ -106,8 +133,8 @@ JPEG のバイナリを返します。チャットのメンバーのみ。
 
 | データ | 期間 |
 |---|---|
-| 未受信のイベント | 7日 |
-| 受信済みのイベント | 全員が ack した時点で即削除 |
+| 未受信のイベントと画像 | 7日 |
+| 受信済みのイベントと画像 | 全員が ack した時点で即削除 |
 | セッション | 30日 |
-| 投稿されなかった画像 | 24時間 |
 | 使われていないFCMトークン | 60日 |
+| アイコン | 本人が変更・削除するまで |

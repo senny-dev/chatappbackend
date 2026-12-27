@@ -21,10 +21,6 @@
     }
   ],
 
-  "r2_buckets": [
-    { "binding": "IMAGES", "bucket_name": "chatapp-images" }
-  ],
-
   "durable_objects": {
     "bindings": [{ "name": "USER_HUB", "class_name": "UserHub" }]
   },
@@ -32,6 +28,6 @@
     { "tag": "v1", "new_sqlite_classes": ["UserHub"] }
   ],
 
-  // 1時間ごとに期限切れ・孤立データを掃除
+  // 1時間ごとに期限切れデータを掃除
   "triggers": { "crons": ["0 * * * *"] }
 }
