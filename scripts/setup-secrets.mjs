@@ -68,6 +68,6 @@ rl.close();
 console.log(
   failed
     ? "\n失敗した項目があります。直してから、もう一度 npm run setup を実行してください。"
-    : "\n続けて npm run db:migrate と npm run deploy を実行し、/health?check=all を開いて確かめてください。"
+    : "\n続けて npm run db:migrate と npm run deploy を実行し、DIAG_TOKEN を設定し、x-diag-token ヘッダ付きで /health?check=all を呼んで確かめてください。"
 );
 process.exitCode = failed ? 1 : 0;

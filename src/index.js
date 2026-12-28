@@ -6,7 +6,16 @@ import { tursoExec, tursoFirst, ensureTursoSchema, TursoError } from "./turso.js
 export { UserHub } from "./hub.js";
 
 // apiVersion 8：保存先の診断、通知を出さない本文（編集など）（仕様は API.md）
-const API_VERSION = 8;
+const API_VERSION = 13;
+// リクエストの本体の上限（画像・音声の base64 を含めても余裕のある大きさ）
+const MAX_BODY_BYTES = 2_500_000;
+// 通話のチャンネル名：c_<チャットID>_<16桁の16進数>（Agora の上限 64 文字以内）。所属の確認に使う
+const CALL_CHANNEL_RE = /^c_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_[0-9a-f]{16}$/;
+// オンライン表示：この時間以内に「在席の合図」が届いていれば、オンラインとみなす（端末は30秒ごとに送る）
+const ONLINE_WINDOW_MS = 75_000;
+// プロフィールの入力の形式（誕生日は MM-DD、URL は http(s) のみ）
+const BIRTHDAY_RE = /^(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+const URL_RE = /^https?:\/\/\S{1,300}$/;
 const EVENT_TYPES = new Set(["text", "image", "call", "reaction", "delete"]);
 const PUSH_TYPES = new Set(["invite", "text", "image", "call"]);
 const IMAGE_MIME = new Set(["image/webp", "image/jpeg"]);
@@ -63,17 +72,19 @@ async function route(req, env, ctx) {
 
   if (p === "/health" && m === "GET") {
     const check = url.searchParams.get("check");
-    if (check === "media" || check === "all") return checkSettings(env, check === "all");
+    if (check === "media" || check === "all") return checkSettings(env, check === "all", diagAllowed(req, env));
     return json({ ok: true, service: "chatapp-api", apiVersion: API_VERSION });
   }
   if (p === "/v1/auth/login" && m === "POST") return login(req, env);
 
   const me = await authenticate(req, env);
   if (!me) return fail(401, "invalid_token", "ログインが必要です");
+  if (p === "/v1/auth/logout" && m === "POST") return logout(req, env);
 
-  if (p === "/v1/me" && m === "GET") return json({ uid: me.uid, name: me.name, avatarUpdatedAt: me.avatarUpdatedAt });
+  if (p === "/v1/me" && m === "GET") return json(profileDto(await profileRow(env, me.uid)));
   if (p === "/v1/me" && m === "PATCH") return patchMe(req, env, me);
   if (p === "/v1/me/key" && m === "PUT") return putPublicKey(req, env, me);
+  if (p === "/v1/me/presence" && m === "POST") return presence(env, me);
   if (p === "/v1/me/avatar" && m === "PUT") return putAvatar(req, env, me);
   if (p === "/v1/chats" && m === "GET") return listChats(env, me);
   if (p === "/v1/friends" && m === "GET") return listFriends(env, me);
@@ -83,16 +94,20 @@ async function route(req, env, ctx) {
   if (p === "/v1/devices" && m === "PUT") return registerDevice(req, env, me);
   if (p === "/v1/me/test-push" && m === "POST") return testPush(env, me);
   if (p === "/v1/ws" && m === "GET") return websocket(req, env, me);
-  if (p === "/v1/agora/token" && m === "GET") return agoraToken(url, env);
+  if (p === "/v1/agora/token" && m === "GET") return agoraToken(url, env, me);
 
   let x;
-  if ((x = p.match(/^\/v1\/users\/([\w-]+)$/)) && m === "GET") return getUser(x[1], env);
+  if ((x = p.match(/^\/v1\/users\/([\w-]+)$/)) && m === "GET") return getUser(x[1], env, me);
+  if ((x = p.match(/^\/v1\/users\/([\w-]+)\/block$/)) && m === "POST") return setBlock(x[1], true, env, me);
+  if ((x = p.match(/^\/v1\/users\/([\w-]+)\/block$/)) && m === "DELETE") return setBlock(x[1], false, env, me);
+  if ((x = p.match(/^\/v1\/friends\/([\w-]+)$/)) && m === "DELETE") return removeFriend(x[1], env, me);
   if ((x = p.match(/^\/v1\/users\/([\w-]+)\/avatar$/)) && m === "GET") return getAvatar(x[1], env);
   if ((x = p.match(/^\/v1\/events\/([\w-]+)\/ack$/)) && m === "POST") return ack(x[1], env, me);
   if ((x = p.match(/^\/v1\/friends\/requests\/([\w-]+)\/accept$/)) && m === "POST") return acceptFriendRequest(x[1], env, ctx, me);
   if ((x = p.match(/^\/v1\/friends\/requests\/([\w-]+)\/decline$/)) && m === "POST") return declineFriendRequest(x[1], env, me);
   if ((x = p.match(/^\/v1\/friends\/requests\/([\w-]+)$/)) && m === "DELETE") return cancelFriendRequest(x[1], env, me);
   if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/members$/)) && m === "POST") return addMembers(req, x[1], env, ctx, me);
+  if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/members\/([\w-]+)$/)) && m === "DELETE") return removeMember(x[1], x[2], env, ctx, me);
   if ((x = p.match(/^\/v1\/chats\/([\w-]+)$/)) && m === "PATCH") return renameGroup(req, x[1], env, ctx, me);
   if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/avatar$/)) && m === "PUT") return putGroupAvatar(req, x[1], env, ctx, me);
   if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/avatar$/)) && m === "GET") return getGroupAvatar(x[1], env, me);
@@ -108,11 +123,26 @@ async function route(req, env, ctx) {
 
 // 保存先（D1・Turso）が使えるかを、原因の種類だけで返す（ブラウザで開いて確かめられる）。
 // all のときは、通知（FCM）と通話（Agora）の設定も確かめる
-async function checkSettings(env, all) {
+// 診断の詳細は、運用者だけが知る DIAG_TOKEN（x-diag-token ヘッダ）があるときに限る（定数時間で比較）
+function diagAllowed(req, env) {
+  const expected = env.DIAG_TOKEN || "";
+  const given = req.headers.get("x-diag-token") || "";
+  if (expected.length < 24 || given.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ given.charCodeAt(i);
+  return diff === 0;
+}
+
+async function checkSettings(env, all, detailed) {
+  // 未認証の呼び出しには、状態も外部への通信も返さない
+  if (!detailed) return json({ ok: true, apiVersion: API_VERSION });
   let d1 = "ok";
   try {
     await env.DB.prepare("SELECT media_mime FROM events LIMIT 1").first();
     await env.DB.prepare("SELECT avatar_updated_at FROM chats LIMIT 1").first();
+    await env.DB.prepare("SELECT bio, birthday, url, url_text, last_seen FROM users LIMIT 1").first();
+    await env.DB.prepare("SELECT blocker_uid FROM user_blocks LIMIT 1").first();
+    await env.DB.prepare("SELECT chat_id FROM chat_removed LIMIT 1").first();
   } catch (e) {
     console.error("d1 check failed", e);
     d1 = "migration_required";
@@ -146,7 +176,16 @@ async function checkSettings(env, all) {
 
 // ---------- 認証・ユーザー ----------
 
+// ログアウト：この端末のセッションを、サーバーでも無効にする（盗まれたトークンを残さない）
+async function logout(req, env) {
+  const token = (req.headers.get("Authorization") || "").slice(7);
+  await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await sha256Hex(token)).run();
+  return json({ ok: true });
+}
+
 async function login(req, env) {
+  const ip = req.headers.get("cf-connecting-ip") || "unknown";
+  if (!(await rateLimit(env, "login:" + ip, 20, 60_000))) return fail(429, "rate_limited", "試行が多すぎます。少し待ってください");
   const body = await readJson(req);
   if (!body?.senninAccessToken) return fail(400, "invalid_request", "senninAccessToken が必要です");
 
@@ -222,20 +261,120 @@ async function getAvatar(uid, env) {
   return json({ mime: legacy.mime, data: legacy.data, updatedAt: legacy.updated_at });
 }
 
-// 名前変更（1〜20文字）
+// プロフィールの変更。送った項目だけを変える（空文字・null は「未設定」に戻す）
+const optText = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+
 async function patchMe(req, env, me) {
   const b = await readJson(req);
-  const name = typeof b?.name === "string" ? b.name.trim() : "";
-  if (!name || name.length > 20) return fail(400, "invalid_request", "名前は1〜20文字で入力してください");
-  await env.DB.prepare("UPDATE users SET name = ? WHERE uid = ?").bind(name, me.uid).run();
-  return json({ ok: true, name });
+  const set = {};
+  if (b && "name" in b) {
+    const name = typeof b.name === "string" ? b.name.trim() : "";
+    if (!name || name.length > 20) return fail(400, "invalid_request", "名前は1〜20文字で入力してください");
+    set.name = name;
+  }
+  if (b && "bio" in b) {
+    const bio = optText(b.bio);
+    if (bio && bio.length > 200) return fail(400, "invalid_request", "自己紹介は200文字までです");
+    set.bio = bio;
+  }
+  if (b && "birthday" in b) {
+    const birthday = optText(b.birthday);
+    if (birthday && !BIRTHDAY_RE.test(birthday)) return fail(400, "invalid_request", "誕生日は MM-DD の形式で送ってください");
+    set.birthday = birthday;
+  }
+  if (b && "url" in b) {
+    const url = optText(b.url);
+    if (url && !URL_RE.test(url)) return fail(400, "invalid_request", "URLは http:// か https:// で始めてください");
+    set.url = url;
+  }
+  if (b && "urlText" in b) {
+    const urlText = optText(b.urlText);
+    if (urlText && urlText.length > 30) return fail(400, "invalid_request", "URLの表示文字は30文字までです");
+    set.urlText = urlText;
+  }
+  const cols = { name: "name", bio: "bio", birthday: "birthday", url: "url", urlText: "url_text" };
+  const keys = Object.keys(set);
+  if (keys.length === 0) return fail(400, "invalid_request", "変更する項目がありません");
+  await env.DB.prepare(`UPDATE users SET ${keys.map((k) => `${cols[k]} = ?`).join(", ")} WHERE uid = ?`)
+    .bind(...keys.map((k) => set[k]), me.uid).run();
+  return json({ ok: true, ...profileDto(await profileRow(env, me.uid)) });
 }
 
-// 相手の名前・アイコン更新時刻・公開鍵
-async function getUser(uid, env) {
-  const row = await env.DB.prepare("SELECT uid, name, avatar_updated_at, public_key FROM users WHERE uid = ?").bind(uid).first();
+const PROFILE_COLUMNS = "uid, name, avatar_updated_at, bio, birthday, url, url_text, last_seen";
+
+async function profileRow(env, uid) {
+  return env.DB.prepare(`SELECT ${PROFILE_COLUMNS} FROM users WHERE uid = ?`).bind(uid).first();
+}
+
+// 公開するプロフィール（オンライン状態と最終確認時刻を含む）
+function profileDto(r) {
+  const lastSeen = Number(r.last_seen ?? 0);
+  return {
+    uid: r.uid,
+    name: r.name,
+    avatarUpdatedAt: r.avatar_updated_at ?? 0,
+    bio: r.bio ?? null,
+    birthday: r.birthday ?? null,
+    url: r.url ?? null,
+    urlText: r.url_text ?? null,
+    online: lastSeen > Date.now() - ONLINE_WINDOW_MS,
+    lastSeenAt: lastSeen,
+  };
+}
+
+// 在席の合図（アプリが動いている間、30秒ごとに送る）
+async function presence(env, me) {
+  await env.DB.prepare("UPDATE users SET last_seen = ? WHERE uid = ?").bind(Date.now(), me.uid).run();
+  return json({ ok: true });
+}
+
+// 相手のプロフィール・オンライン状態・公開鍵
+async function getUser(uid, env, me) {
+  const row = await env.DB.prepare(`SELECT ${PROFILE_COLUMNS}, public_key FROM users WHERE uid = ?`).bind(uid).first();
   if (!row) return fail(404, "not_found", "ユーザーが見つかりません");
-  return json({ uid: row.uid, name: row.name, avatarUpdatedAt: row.avatar_updated_at, publicKey: row.public_key });
+  const blocked = await env.DB.prepare("SELECT 1 AS ok FROM user_blocks WHERE blocker_uid = ? AND blocked_uid = ?")
+    .bind(me.uid, uid).first();
+  return json({ ...profileDto(row), publicKey: row.public_key, blockedByMe: !!blocked });
+}
+
+// ---------- フレンド削除・ブロック（v10） ----------
+
+// 友達を外す（申請の履歴も消す）。会話は残るが、友達でなくなると送信できなくなる。相手には「友達が変わった」と知らせる
+async function removeFriend(uid, env, me) {
+  if (uid === me.uid) return fail(400, "invalid_request", "自分は指定できません");
+  await env.DB.prepare(
+    `DELETE FROM friend_requests
+      WHERE (from_uid = ? AND to_uid = ?) OR (from_uid = ? AND to_uid = ?)`
+  ).bind(me.uid, uid, uid, me.uid).run();
+  await notifyUser(env, uid, "friends");
+  return json({ ok: true });
+}
+
+// ブロック：友達も外れ、以後どちらからも友達申請・メッセージができなくなる。相手には知らせない（ブロックの有無は見えない）
+async function setBlock(uid, on, env, me) {
+  if (uid === me.uid) return fail(400, "invalid_request", "自分は指定できません");
+  if (on) {
+    const target = await env.DB.prepare("SELECT uid FROM users WHERE uid = ?").bind(uid).first();
+    if (!target) return fail(404, "not_found", "ユーザーが見つかりません");
+    await env.DB.prepare(
+      "INSERT INTO user_blocks (blocker_uid, blocked_uid, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING"
+    ).bind(me.uid, uid, Date.now()).run();
+    await env.DB.prepare(
+      `DELETE FROM friend_requests
+        WHERE (from_uid = ? AND to_uid = ?) OR (from_uid = ? AND to_uid = ?)`
+    ).bind(me.uid, uid, uid, me.uid).run();
+  } else {
+    await env.DB.prepare("DELETE FROM user_blocks WHERE blocker_uid = ? AND blocked_uid = ?").bind(me.uid, uid).run();
+  }
+  return json({ ok: true, blockedByMe: on });
+}
+
+// どちらかがブロックしているか
+async function isBlockedEither(env, a, b) {
+  const row = await env.DB.prepare(
+    "SELECT 1 AS ok FROM user_blocks WHERE (blocker_uid = ? AND blocked_uid = ?) OR (blocker_uid = ? AND blocked_uid = ?)"
+  ).bind(a, b, b, a).first();
+  return !!row;
 }
 
 // 公開鍵の登録（X25519 の公開鍵は 32 バイト → base64 は 44 文字）
@@ -253,8 +392,8 @@ async function putPublicKey(req, env, me) {
 
 // 一覧：友達（承認済み）・届いている申請・送った申請
 async function listFriends(env, me) {
-  const friends = (await env.DB.prepare(
-    `SELECT u.uid, u.name, u.avatar_updated_at AS avatarAt,
+  const friendRows = (await env.DB.prepare(
+    `SELECT u.uid, u.name, u.avatar_updated_at AS avatarAt, u.last_seen AS lastSeenAt,
             (SELECT a.chat_id FROM chat_members a
                JOIN chat_members b ON b.chat_id = a.chat_id
                JOIN chats c ON c.id = a.chat_id
@@ -264,6 +403,15 @@ async function listFriends(env, me) {
       WHERE f.status = 'accepted' AND (f.from_uid = ? OR f.to_uid = ?)
       ORDER BY u.name`
   ).bind(me.uid, me.uid, me.uid, me.uid).all()).results;
+  const now = Date.now();
+  const friends = friendRows.map((f) => ({
+    uid: f.uid,
+    name: f.name,
+    avatarAt: f.avatarAt,
+    chatId: f.chatId,
+    online: Number(f.lastSeenAt ?? 0) > now - ONLINE_WINDOW_MS,
+    lastSeenAt: Number(f.lastSeenAt ?? 0),
+  }));
 
   const incoming = (await env.DB.prepare(
     `SELECT f.id, u.uid, u.name, u.avatar_updated_at AS avatarAt, f.created_at AS createdAt
@@ -284,6 +432,7 @@ async function listFriends(env, me) {
 
 // 招待IDで申請する。相手からも申請が来ていれば、その場で友達になる
 async function sendFriendRequest(req, env, ctx, me) {
+  if (!(await rateLimit(env, "friend:" + me.uid, 30, 60_000))) return fail(429, "rate_limited", "申請が多すぎます。少し待ってください");
   const b = await readJson(req);
   const code = String(b?.inviteCode ?? "").trim().toUpperCase();
   if (!code) return fail(400, "invalid_request", "IDを入力してください");
@@ -291,6 +440,7 @@ async function sendFriendRequest(req, env, ctx, me) {
   const target = await env.DB.prepare("SELECT uid, name FROM users WHERE invite_code = ?").bind(code).first();
   if (!target) return fail(404, "not_found", "IDが見つかりません");
   if (target.uid === me.uid) return fail(400, "invalid_request", "自分には申請できません");
+  if (await isBlockedEither(env, me.uid, target.uid)) return fail(403, "blocked", "この相手には申請できません");
 
   const rows = (await env.DB.prepare(
     `SELECT id, from_uid, to_uid, status FROM friend_requests
@@ -546,6 +696,23 @@ async function testPush(env, me) {
 }
 
 // グループにメンバーを追加（友達だけ）
+// グループからメンバーを外す（外された人が、自分で抜ける場合も同じ）。メンバーなら誰でも外せる
+// 鍵は端末が作り直して配る（外された人は、以後の本文を読めない）
+async function removeMember(chatId, uid, env, ctx, me) {
+  const group = await groupOf(env, chatId, me);
+  if (group.error) return group.error;
+  if (!(await isMember(env, chatId, uid))) return fail(404, "not_found", "そのメンバーはいません");
+  await env.DB.prepare("DELETE FROM chat_members WHERE chat_id = ? AND uid = ?").bind(chatId, uid).run();
+  await env.DB.prepare("INSERT INTO chat_removed (chat_id, uid, removed_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
+    .bind(chatId, uid, Date.now()).run();
+  await env.DB.prepare("DELETE FROM event_recipients WHERE uid = ? AND event_id IN (SELECT id FROM events WHERE chat_id = ?)")
+    .bind(uid, chatId).run();
+  // 残ったメンバーと、外された人に「変わった」を知らせる（一覧を取り直す）
+  notifyMembers(env, ctx, chatId);
+  ctx.waitUntil(notifyUser(env, uid, "sync"));
+  return json({ ok: true });
+}
+
 async function addMembers(req, chatId, env, ctx, me) {
   if (!(await isMember(env, chatId, me.uid))) return fail(403, "forbidden", "このチャットに参加していません");
   const chat = await env.DB.prepare("SELECT kind, name FROM chats WHERE id = ?").bind(chatId).first();
@@ -558,6 +725,8 @@ async function addMembers(req, chatId, env, ctx, me) {
   const current = (await env.DB.prepare("SELECT uid FROM chat_members WHERE chat_id = ?").bind(chatId).all())
     .results.map((r) => r.uid);
   const fresh = uids.filter((u) => !current.includes(u));
+  const removed = (await env.DB.prepare("SELECT uid FROM chat_removed WHERE chat_id = ?").bind(chatId).all()).results.map((r) => r.uid);
+  if (fresh.some((u) => removed.includes(u))) return fail(403, "forbidden", "一度外された人は、このグループに戻れません");
   if (current.length + fresh.length > MAX_GROUP_MEMBERS) return fail(400, "invalid_request", `メンバーは最大${MAX_GROUP_MEMBERS}人です`);
   for (const uid of fresh) {
     if (!(await areFriends(env, me.uid, uid))) return fail(403, "forbidden", "友達だけをグループに追加できます");
@@ -587,6 +756,16 @@ async function membersOf(env, chatId) {
 
 async function postEvent(req, chatId, env, ctx, me) {
   if (!(await isMember(env, chatId, me.uid))) return fail(403, "forbidden", "このチャットに参加していません");
+  if (!(await rateLimit(env, "event:" + me.uid, 240, 60_000))) return fail(429, "rate_limited", "送信が多すぎます。少し待ってください");
+  // 1対1は、友達のあいだだけ送れる（友達を外した・ブロックされたあとは送れない）
+  const kindRow = await env.DB.prepare("SELECT kind FROM chats WHERE id = ?").bind(chatId).first();
+  if (kindRow?.kind === "dm") {
+    const partner = await env.DB.prepare("SELECT uid FROM chat_members WHERE chat_id = ? AND uid <> ?")
+      .bind(chatId, me.uid).first();
+    if (!partner || !(await areFriends(env, me.uid, partner.uid))) {
+      return fail(403, "not_friends", "友達ではないため、送信できません");
+    }
+  }
 
   const b = await readJson(req);
   if (!b || typeof b.id !== "string" || !b.id || b.id.length > 64 || !EVENT_TYPES.has(b.type)) {
@@ -610,7 +789,7 @@ async function postEvent(req, chatId, env, ctx, me) {
     action: null,
     image: null,
     // true の本文は、プッシュ通知を出さない（メッセージの編集など）。同期の合図は送る
-    silent: b.type === "text" && b.silent === true,
+    silent: (b.type === "text" || b.type === "call") && b.silent === true,
   };
 
   if (b.type === "text" && !ev.text) return fail(400, "invalid_request", "本文がありません");
@@ -817,9 +996,12 @@ async function websocket(req, env, me) {
   return stub.fetch(req);
 }
 
-function agoraToken(url, env) {
+async function agoraToken(url, env, me) {
   const channel = url.searchParams.get("channel") || "";
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(channel)) return fail(400, "invalid_request", "channel が不正です");
+  const m = CALL_CHANNEL_RE.exec(channel);
+  if (!m) return fail(400, "invalid_request", "channel が不正です");
+  // 通話は、そのチャットのメンバーだけが参加できる（チャンネル名を知っていても、他人の通話には入れない）
+  if (!(await isMember(env, m[1], me.uid))) return fail(403, "forbidden", "この通話には参加できません");
   return json({ token: buildAgoraToken(env, channel) });
 }
 
@@ -837,6 +1019,7 @@ async function cleanup(env) {
 
   await env.DB.batch([
     env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(now),
+    env.DB.prepare("DELETE FROM rate_counters WHERE expires_at < ?").bind(now),
     env.DB.prepare("DELETE FROM devices WHERE updated_at < ?").bind(now - DEVICE_TTL_MS),
   ]);
 
@@ -945,10 +1128,25 @@ const str = (v, max) => (typeof v === "string" && v.length > 0 ? v.slice(0, max)
 
 async function readJson(req) {
   try {
-    return await req.json();
+    if (Number(req.headers.get("content-length") || 0) > MAX_BODY_BYTES) return null;
+    const text = await req.text();
+    if (text.length > MAX_BODY_BYTES) return null;
+    return JSON.parse(text);
   } catch {
     return null;
   }
+}
+
+// 一定時間あたりの回数を数える。上限を超えたら false
+async function rateLimit(env, key, max, windowMs) {
+  const now = Date.now();
+  const id = `${key}:${Math.floor(now / windowMs)}`;
+  await env.DB.prepare(
+    `INSERT INTO rate_counters (id, count, expires_at) VALUES (?, 1, ?)
+     ON CONFLICT (id) DO UPDATE SET count = count + 1`
+  ).bind(id, now + windowMs * 2).run();
+  const row = await env.DB.prepare("SELECT count FROM rate_counters WHERE id = ?").bind(id).first();
+  return (row?.count ?? 0) <= max;
 }
 
 async function sha256Hex(s) {

@@ -114,4 +114,3 @@ API_BASE=https://... npm run test:smoke   # デプロイ後の簡易確認
 - グループの名前の変更（`PATCH /v1/chats/{chatId}`）。変わると、メンバー全員に `sync` が届く
 - 通知のテスト（`POST /v1/me/test-push`）。FCM の応答（成功・未登録・エラー）を返す。`sendFcm` は応答を `{ status, httpStatus, detail }` で返す
 - 移行：`npm run db:migrate` で 0006 を適用する。既存のグループは、アイコン未設定（時刻 0）として扱われる
-by sennin

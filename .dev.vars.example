@@ -1,3 +1,4 @@
 # ローカル開発用（コピーして .dev.vars にする。Gitに入れないこと）
 FCM_SERVICE_ACCOUNT={"type":"service_account","project_id":"...","private_key":"-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n","client_email":"..."}
 AGORA_APP_CERT=YOUR_AGORA_APP_CERT
+DIAG_TOKEN=

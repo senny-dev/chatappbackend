@@ -1,4 +1,4 @@
-# lynk API 仕様（apiVersion 8）
+# lynk API 仕様（apiVersion 13）
 
 アプリとサーバーの間の契約です。サーバーを変えるときは、先にこの仕様を更新してください。
 
@@ -47,18 +47,37 @@
 { "sessionToken": "ses_...", "uid": "<sub>", "name": "...", "inviteCode": "ABCD2345" }
 ```
 
-### GET `/v1/me`
+### GET `/v1/me`（v9：プロフィールを含む）
 ```json
-{ "uid": "<sub>", "name": "...", "avatarUpdatedAt": 1767000000000 }
+{
+  "uid": "<sub>", "name": "...", "avatarUpdatedAt": 1767000000000,
+  "bio": "よろしくお願いします", "birthday": "10-15", "url": "https://example.com", "urlText": "ホームページ",
+  "online": true, "lastSeenAt": 1767000000000
+}
 ```
+未設定の項目は `null`。
 
-### PATCH `/v1/me`
-名前を変更（1〜20文字）。
+### PATCH `/v1/me`（v9：プロフィールの変更）
+送った項目だけを変える。空文字 `""` は「未設定（null）」に戻す。
+| 項目 | 形式 |
+|---|---|
+| `name` | 1〜20文字（空は不可） |
+| `bio` | 自己紹介。200文字まで |
+| `birthday` | `MM-DD`（例：`10-15`）。それ以外は `400` |
+| `url` | `http://` か `https://` で始まる。300文字まで。それ以外は `400` |
+| `urlText` | URLの表示文字。30文字まで（空なら画面には URL をそのまま出す） |
 ```json
 // request
-{ "name": "新しい名前" }
+{ "name": "新しい名前", "bio": "こんにちは", "birthday": "10-15", "url": "https://example.com", "urlText": "ホームページ" }
+// response 200（GET /v1/me と同じ形）
+{ "ok": true, "uid": "...", "name": "新しい名前", "bio": "こんにちは", "birthday": "10-15", "url": "https://example.com", "urlText": "ホームページ", "online": true, "lastSeenAt": 1767000000000, "avatarUpdatedAt": 0 }
+```
+
+### POST `/v1/me/presence`（v9：在席の合図）
+アプリが動いている間、30秒ごとに送る。最後の合図から75秒以内なら「オンライン」、それ以外は「オフライン」。
+```json
 // response 200
-{ "ok": true, "name": "新しい名前" }
+{ "ok": true }
 ```
 
 ### PUT `/v1/me/avatar`
@@ -76,10 +95,14 @@
 ```
 アイコン未設定なら `404`。
 
-### GET `/v1/users/{uid}`
-相手の名前・アイコン更新時刻・公開鍵。
+### GET `/v1/users/{uid}`（v9：プロフィールとオンライン状態を含む。v10：`blockedByMe`）
+相手の名前・アイコン更新時刻・プロフィール・オンライン状態・公開鍵。
 ```json
-{ "uid": "...", "name": "...", "avatarUpdatedAt": 1767000000000, "publicKey": "<44文字の base64>" }
+{
+  "uid": "...", "name": "...", "avatarUpdatedAt": 1767000000000,
+  "bio": null, "birthday": "10-15", "url": null, "urlText": null,
+  "online": false, "lastSeenAt": 1767000000000, "publicKey": "<44文字の base64>"
+}
 ```
 
 ### PUT `/v1/me/key`
@@ -101,14 +124,27 @@
 ### GET `/v1/friends`
 ```json
 {
-  "friends":  [ { "uid": "...", "name": "...", "avatarAt": 1767000000000, "chatId": "<uuid>" } ],
+  "friends":  [ { "uid": "...", "name": "...", "avatarAt": 1767000000000, "chatId": "<uuid>", "online": true, "lastSeenAt": 1767000000000 } ],
   "incoming": [ { "id": "<requestId>", "uid": "...", "name": "...", "avatarAt": 0, "createdAt": 1767000000000 } ],
   "outgoing": [ { "id": "<requestId>", "uid": "...", "name": "...", "avatarAt": 0, "createdAt": 1767000000000 } ]
 }
 ```
-- `friends`: 承認済みの友達。`chatId` は1対1チャットのID（無ければ `null`）。
+- `friends`: 承認済みの友達。`chatId` は1対1チャットのID（無ければ `null`）。`online` と `lastSeenAt`（v9）はオンライン表示に使う。
 - `incoming`: 相手から届いている、未承認の申請。
 - `outgoing`: 自分が送った、未承認の申請。
+
+### DELETE `/v1/friends/{uid}`（v10：友達を外す）
+友達関係と、そのあいだの申請を消す。会話は残る。友達でなくなると、1対1の会話は送信できなくなる（`403 not_friends`）。相手には `friends` の合図が届く。
+```json
+{ "ok": true }
+```
+
+### POST `/v1/users/{uid}/block`・DELETE `/v1/users/{uid}/block`（v10：ブロック・解除）
+ブロックすると、友達関係と申請が消え、どちらからも友達申請・1対1のメッセージができなくなる。相手には知らせない。解除しても友達には戻らない（もう一度申請する）。
+```json
+{ "ok": true, "blockedByMe": true }
+```
+- 申請を送ろうとした相手がブロックしている・されている場合は `403 blocked`。
 
 ### POST `/v1/friends/requests`
 ```json
@@ -285,7 +321,8 @@
 
 ## 通話
 
-### GET `/v1/agora/token?channel={name}`
+### GET `/v1/agora/token?channel={name}`（v11：所属の確認）
+チャンネル名は `c_<チャットID>_<16桁の16進数>` の形式のみ。そのチャットのメンバーでなければ `403 forbidden`。形式が違えば `400`。
 ```json
 { "token": "..." }
 ```
@@ -347,3 +384,36 @@
 - v6 は v5 と互換の追加が中心です（`sync` の `mime` 追加、上限の拡大、音声の追加、既読の修正）。
 - 既読の修正が入るので、既読の表示を使うアプリは v6 を前提にしてください。
 - アプリとサーバーは同時に更新してください。
+
+## 変更履歴（v9）
+
+- `GET /v1/me`・`PATCH /v1/me`・`GET /v1/users/{uid}` に、自己紹介（`bio`）・誕生日（`birthday`）・URL（`url`・`urlText`）を追加。
+- `online`・`lastSeenAt` を、`GET /v1/users/{uid}` と `GET /v1/friends` に追加。`POST /v1/me/presence` を新設。
+- DB：`npm run db:migrate` で `0007_profile_presence.sql` を適用（`users` に列を追加）。アプリとサーバーは同時に更新する。
+
+## 変更履歴（v10）
+
+- `DELETE /v1/friends/{uid}`（友達を外す）、`POST`・`DELETE /v1/users/{uid}/block`（ブロック・解除）を追加。
+- `GET /v1/users/{uid}` に `blockedByMe` を追加。
+- 1対1（`dm`）のチャットへのイベント送信は、友達のあいだだけ（それ以外は `403 not_friends`）。
+- DB：`npm run db:migrate` で `0008_block.sql` を適用（`user_blocks` を作る）。
+
+## 変更履歴（v11）
+
+- `POST /v1/auth/logout` を追加。この端末のセッションを、サーバーでも無効にする。
+- 通話のチャンネル名は `c_<チャットID>_<16桁>`。`/v1/agora/token` は、そのチャットのメンバーにだけトークンを出す（以前の `c_<uuid>` の形式は使えない）。
+- 診断 `GET /health?check=media|all` の詳細は、ヘッダ `x-diag-token` が環境変数 `DIAG_TOKEN`（24文字以上）と一致するときだけ返す。未認証では `{ ok, apiVersion }` のみ。
+- レート制限（超えると `429 rate_limited`）：ログイン（送信元IPごと 1分20回）、友達申請（ユーザーごと 1分30回）、イベント送信（ユーザーごと 1分240回）。
+- リクエストの本体は 2.5MB まで（超えると `400 invalid_request`）。
+- DB：`npm run db:migrate` で `0009_rate_limit.sql` を適用（`rate_counters` を作る）。
+- 運用：`wrangler secret put DIAG_TOKEN` で設定（未設定なら診断の詳細は出ない）。
+
+## 変更履歴（v12）
+
+- `DELETE /v1/chats/{chatId}/members/{uid}` を追加。グループからメンバーを外す（メンバーなら誰でも外せる。自分を指定すれば抜ける）。残ったメンバーと外された人に `sync` の合図が届く。
+
+## 変更履歴（v13）
+
+- グループからメンバーを外すと、その人は二度とそのグループに戻れない（`POST /v1/chats/{chatId}/members` で再度追加すると `403 forbidden`）。外した時点で、その人宛ての未配信イベントも消える。
+- 通話の終了は `type: call` のイベントで、`targetId` に通話のカードのIDを入れ、`text` は暗号化した `{ "k": "callend" }`。通知は出さない（`silent: true` は `call` でも有効）。
+- DB：`npm run db:migrate` で `0010_chat_removed.sql` を適用。
