@@ -8,15 +8,15 @@
   // 公開してよい設定値（秘密情報は secret にする）
   "vars": {
     "SENNIN_BASE": "https://sennin-account-api.xianrendesu.workers.dev",
-    "FCM_PROJECT_ID": "YOUR_FIREBASE_PROJECT_ID",
-    "AGORA_APP_ID": "YOUR_AGORA_APP_ID"
+    "FCM_PROJECT_ID": "chatapp-d6c1a",
+    "AGORA_APP_ID": "d9582a7538894e64bb935e2ceba0bb70"
   },
 
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "chatapp-db",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "database_id": "3f273eff-c1dc-454d-bd5f-cc2ad9065c02",
       "migrations_dir": "migrations"
     }
   ],
