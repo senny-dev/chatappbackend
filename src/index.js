@@ -1,22 +1,26 @@
 import { verifySenninToken } from "./sennin.js";
 import { sendFcm } from "./fcm.js";
 import { buildAgoraToken } from "./agora.js";
+import { tursoExec, tursoFirst, ensureTursoSchema } from "./turso.js";
 
 export { UserHub } from "./hub.js";
 
-// apiVersion 5：フレンド申請・グループ・既読（仕様は API.md）
-const API_VERSION = 5;
+// apiVersion 7：グループの名前・アイコン（作成時と後から変更）、テスト送信（仕様は API.md）
+const API_VERSION = 7;
 const EVENT_TYPES = new Set(["text", "image", "call", "reaction", "delete"]);
 const PUSH_TYPES = new Set(["invite", "text", "image", "call"]);
-const ALLOWED_MIME = new Set(["image/webp", "image/jpeg"]);
+const IMAGE_MIME = new Set(["image/webp", "image/jpeg"]);
+const AUDIO_MIME = new Set(["audio/mp4", "audio/ogg", "audio/webm"]);
+const ATTACHMENT_MIME = new Set([...IMAGE_MIME, ...AUDIO_MIME]);
 
 const EVENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DEVICE_TTL_MS = 60 * 24 * 60 * 60 * 1000;
 
-// base64 の文字数上限（D1 の行サイズ・文の長さに収まるよう低めに設定）
-const MAX_CHAT_IMAGE_B64 = 200_000; // 約150KB
-const MAX_AVATAR_B64 = 40_000;      // 約30KB
+// base64 の文字数上限（本体は Turso に入るので、v5 より大きく取る）
+const MAX_CHAT_IMAGE_B64 = 1_400_000; // 約1MB
+const MAX_AVATAR_B64 = 400_000;       // 約300KB
+const MAX_VOICE_B64 = 1_500_000;      // 約1.1MB（AAC 96kbps で約90秒）
 const MAX_GROUP_MEMBERS = 30;       // 作成者を含む
 const MAX_GROUP_NAME = 30;
 
@@ -70,6 +74,7 @@ async function route(req, env, ctx) {
   if (p === "/v1/groups" && m === "POST") return createGroup(req, env, ctx, me);
   if (p === "/v1/sync" && m === "GET") return sync(url, env, me);
   if (p === "/v1/devices" && m === "PUT") return registerDevice(req, env, me);
+  if (p === "/v1/me/test-push" && m === "POST") return testPush(env, me);
   if (p === "/v1/ws" && m === "GET") return websocket(req, env, me);
   if (p === "/v1/agora/token" && m === "GET") return agoraToken(url, env);
 
@@ -81,7 +86,10 @@ async function route(req, env, ctx) {
   if ((x = p.match(/^\/v1\/friends\/requests\/([\w-]+)\/decline$/)) && m === "POST") return declineFriendRequest(x[1], env, me);
   if ((x = p.match(/^\/v1\/friends\/requests\/([\w-]+)$/)) && m === "DELETE") return cancelFriendRequest(x[1], env, me);
   if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/members$/)) && m === "POST") return addMembers(req, x[1], env, ctx, me);
-  if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/read$/)) && m === "POST") return markRead(req, x[1], env, me);
+  if ((x = p.match(/^\/v1\/chats\/([\w-]+)$/)) && m === "PATCH") return renameGroup(req, x[1], env, ctx, me);
+  if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/avatar$/)) && m === "PUT") return putGroupAvatar(req, x[1], env, ctx, me);
+  if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/avatar$/)) && m === "GET") return getGroupAvatar(x[1], env, me);
+  if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/read$/)) && m === "POST") return markRead(req, x[1], env, ctx, me);
   if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/events$/)) && m === "POST") return postEvent(req, x[1], env, ctx, me);
   if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/events\/([\w-]+)\/image$/)) && m === "GET") {
     return getChatImage(x[1], x[2], env, me);
@@ -140,26 +148,31 @@ async function authenticate(req, env) {
   return { uid: row.uid, name: row.name, avatarUpdatedAt: row.avatar_updated_at };
 }
 
-// アイコン：本人が設定。最新の更新時刻を users に持たせ、画像本体は avatars に置く
+// アイコン：本人が設定。最新の更新時刻を users に持たせ、画像本体は Turso の avatars に置く
 async function putAvatar(req, env, me) {
-  const parsed = parseImage(await readJson(req), MAX_AVATAR_B64);
+  const parsed = parseImage(await readJson(req), MAX_AVATAR_B64, IMAGE_MIME);
   if (parsed.error) return fail(400, "invalid_image", parsed.error);
 
   const now = Date.now();
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO avatars (uid, mime, data, updated_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT (uid) DO UPDATE SET mime = excluded.mime, data = excluded.data, updated_at = excluded.updated_at`
-    ).bind(me.uid, parsed.value.mime, parsed.value.data, now),
-    env.DB.prepare("UPDATE users SET avatar_updated_at = ? WHERE uid = ?").bind(now, me.uid),
-  ]);
+  await ensureTursoSchema(env);
+  await tursoExec(env, [{
+    sql: `INSERT INTO avatars (uid, mime, data, updated_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT (uid) DO UPDATE SET mime = excluded.mime, data = excluded.data, updated_at = excluded.updated_at`,
+    args: [me.uid, parsed.value.mime, parsed.value.data, now],
+  }]);
+  await env.DB.prepare("UPDATE users SET avatar_updated_at = ? WHERE uid = ?").bind(now, me.uid).run();
   return json({ ok: true, updatedAt: now });
 }
 
 async function getAvatar(uid, env) {
-  const row = await env.DB.prepare("SELECT mime, data, updated_at FROM avatars WHERE uid = ?").bind(uid).first();
-  if (!row) return fail(404, "not_found", "アイコンがありません");
-  return json({ mime: row.mime, data: row.data, updatedAt: row.updated_at });
+  await ensureTursoSchema(env);
+  const row = await tursoFirst(env, "SELECT mime, data, updated_at FROM avatars WHERE uid = ?", [uid]);
+  if (row) return json({ mime: row.mime, data: row.data, updatedAt: row.updated_at });
+
+  // v5 以前に D1 へ保存したアイコンの読み出し（移行の間だけ）
+  const legacy = await env.DB.prepare("SELECT mime, data, updated_at FROM avatars WHERE uid = ?").bind(uid).first();
+  if (!legacy) return fail(404, "not_found", "アイコンがありません");
+  return json({ mime: legacy.mime, data: legacy.data, updatedAt: legacy.updated_at });
 }
 
 // 名前変更（1〜20文字）
@@ -320,7 +333,7 @@ async function areFriends(env, a, b) {
 // 自分のチャット一覧（メンバーの名前・アイコン・既読位置つき）。端末はこれを正として同期する
 async function listChats(env, me) {
   const chats = (await env.DB.prepare(
-    `SELECT c.id, c.kind, c.name FROM chats c
+    `SELECT c.id, c.kind, c.name, c.avatar_updated_at AS avatarUpdatedAt FROM chats c
        JOIN chat_members m ON m.chat_id = c.id
       WHERE m.uid = ?
       ORDER BY c.created_at DESC`
@@ -342,6 +355,7 @@ async function listChats(env, me) {
       chatId: c.id,
       kind: c.kind,
       name: c.name,
+      avatarUpdatedAt: c.avatarUpdatedAt ?? 0,
       members: byChat.get(c.id) ?? [],
     })),
   });
@@ -379,10 +393,20 @@ async function createGroup(req, env, ctx, me) {
     if (!(await areFriends(env, me.uid, uid))) return fail(403, "forbidden", "友達だけをグループに追加できます");
   }
 
+  // アイコン（任意）。作成と同時に保存する
+  let avatar = null;
+  if (b?.avatar !== undefined && b?.avatar !== null) {
+    const parsed = parseImage(b.avatar, MAX_AVATAR_B64, IMAGE_MIME);
+    if (parsed.error) return fail(400, "invalid_image", parsed.error);
+    avatar = parsed.value;
+  }
+
   const chatId = crypto.randomUUID();
   const now = Date.now();
+  if (avatar) await putGroupAvatarRow(env, chatId, avatar, now);
   await env.DB.batch([
-    env.DB.prepare("INSERT INTO chats (id, created_at, kind, name) VALUES (?, ?, 'group', ?)").bind(chatId, now, name),
+    env.DB.prepare("INSERT INTO chats (id, created_at, kind, name, avatar_updated_at) VALUES (?, ?, 'group', ?, ?)")
+      .bind(chatId, now, name, avatar ? now : 0),
     ...[me.uid, ...uids].map((uid) =>
       env.DB.prepare("INSERT INTO chat_members (chat_id, uid) VALUES (?, ?)").bind(chatId, uid)
     ),
@@ -392,7 +416,86 @@ async function createGroup(req, env, ctx, me) {
   const members = await insertEvent(env, ev);
   publish(env, ctx, members, me.uid, ev, name, "グループに招待されました");
 
-  return json({ chatId, name, members: await membersOf(env, chatId) }, 201);
+  return json({ chatId, name, avatarUpdatedAt: avatar ? now : 0, members: await membersOf(env, chatId) }, 201);
+}
+
+// ---------- グループの名前・アイコン（v7） ----------
+
+// 名前の変更（メンバーなら誰でも）。全員に「変わった」と知らせる（端末は一覧を取り直す）
+async function renameGroup(req, chatId, env, ctx, me) {
+  const group = await groupOf(env, chatId, me);
+  if (group.error) return group.error;
+  const b = await readJson(req);
+  const name = typeof b?.name === "string" ? b.name.trim() : "";
+  if (!name || name.length > MAX_GROUP_NAME) return fail(400, "invalid_request", "グループ名は1〜30文字で入力してください");
+  await env.DB.prepare("UPDATE chats SET name = ? WHERE id = ?").bind(name, chatId).run();
+  notifyMembers(env, ctx, chatId);
+  return json({ ok: true, name });
+}
+
+// アイコンの変更（メンバーなら誰でも）
+async function putGroupAvatar(req, chatId, env, ctx, me) {
+  const group = await groupOf(env, chatId, me);
+  if (group.error) return group.error;
+  const parsed = parseImage(await readJson(req), MAX_AVATAR_B64, IMAGE_MIME);
+  if (parsed.error) return fail(400, "invalid_image", parsed.error);
+  const now = Date.now();
+  await putGroupAvatarRow(env, chatId, parsed.value, now);
+  await env.DB.prepare("UPDATE chats SET avatar_updated_at = ? WHERE id = ?").bind(now, chatId).run();
+  notifyMembers(env, ctx, chatId);
+  return json({ ok: true, updatedAt: now });
+}
+
+// アイコンの取得（メンバーのみ）。未設定なら 404
+async function getGroupAvatar(chatId, env, me) {
+  const group = await groupOf(env, chatId, me);
+  if (group.error) return group.error;
+  await ensureTursoSchema(env);
+  const row = await tursoFirst(env, "SELECT mime, data, updated_at FROM group_avatars WHERE chat_id = ?", [chatId]);
+  if (!row) return fail(404, "not_found", "アイコンがありません");
+  return json({ mime: row.mime, data: row.data, updatedAt: row.updated_at });
+}
+
+async function putGroupAvatarRow(env, chatId, img, now) {
+  await ensureTursoSchema(env);
+  await tursoExec(env, [{
+    sql: `INSERT INTO group_avatars (chat_id, mime, data, updated_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT (chat_id) DO UPDATE SET mime = excluded.mime, data = excluded.data, updated_at = excluded.updated_at`,
+    args: [chatId, img.mime, img.data, now],
+  }]);
+}
+
+// グループであり、自分がメンバーであることを確かめる（違えば、返す応答を error に入れる）
+async function groupOf(env, chatId, me) {
+  if (!(await isMember(env, chatId, me.uid))) return { error: fail(403, "forbidden", "このチャットに参加していません") };
+  const chat = await env.DB.prepare("SELECT kind FROM chats WHERE id = ?").bind(chatId).first();
+  if (!chat || chat.kind !== "group") return { error: fail(400, "invalid_request", "グループではありません") };
+  return { chat };
+}
+
+// メンバー全員へ「変わった」を知らせる（WebSocket の sync）
+function notifyMembers(env, ctx, chatId) {
+  ctx.waitUntil((async () => {
+    const rows = (await env.DB.prepare("SELECT uid FROM chat_members WHERE chat_id = ?").bind(chatId).all()).results;
+    await Promise.allSettled(rows.map((r) => notifyUser(env, r.uid, "sync")));
+  })());
+}
+
+// ---------- テスト送信（v7）：自分の端末にプッシュ通知を送り、FCM の応答をそのまま返す ----------
+async function testPush(env, me) {
+  const rows = (await env.DB.prepare("SELECT fcm_token, updated_at FROM devices WHERE uid = ?").bind(me.uid).all()).results;
+  if (rows.length === 0) {
+    return json({ ok: false, devices: [], hint: "この端末のFCMトークンが登録されていません。アプリを開き直してください" });
+  }
+  const devices = [];
+  for (const r of rows) {
+    const res = await sendFcm(env, r.fcm_token, {
+      title: "lynk", body: "テスト通知です", chatId: "", eventId: "test-" + Date.now(), type: "test",
+    });
+    if (res.status === "unregistered") await env.DB.prepare("DELETE FROM devices WHERE fcm_token = ?").bind(r.fcm_token).run();
+    devices.push({ tokenTail: r.fcm_token.slice(-8), status: res.status, httpStatus: res.httpStatus, detail: res.detail });
+  }
+  return json({ ok: devices.some((d) => d.status === "ok"), devices });
 }
 
 // グループにメンバーを追加（友達だけ）
@@ -466,7 +569,9 @@ async function postEvent(req, chatId, env, ctx, me) {
   if (b.type === "call" && !ev.text) return fail(400, "invalid_request", "通話チャンネルがありません");
 
   if (b.type === "image") {
-    const parsed = parseImage(b.image, MAX_CHAT_IMAGE_B64);
+    // 画像（image/*）と音声（audio/*）。音声は mime で判別する
+    const isAudio = typeof b.image?.mime === "string" && b.image.mime.startsWith("audio/");
+    const parsed = parseImage(b.image, isAudio ? MAX_VOICE_B64 : MAX_CHAT_IMAGE_B64, ATTACHMENT_MIME);
     if (parsed.error) return fail(400, "invalid_image", parsed.error);
     ev.image = parsed.value;
   }
@@ -485,6 +590,8 @@ async function postEvent(req, chatId, env, ctx, me) {
     if (target && target.sender_id !== me.uid) return fail(403, "forbidden", "他人のメッセージは削除できません");
   }
 
+  // 本体（画像・音声）は先に Turso へ。失敗したらイベントは作らず、端末は同じIDで再送できる
+  if (ev.image) await putChatMedia(env, ev, chatId);
   const members = await insertEvent(env, ev);
 
   // 通知の見出し：グループならグループ名、1対1なら送信者名
@@ -508,13 +615,13 @@ async function insertEvent(env, ev) {
   const stmts = [
     env.DB.prepare(
       `INSERT INTO events (id, chat_id, sender_id, type, text, reply_to_id, reply_preview,
-                           target_id, emoji, action, has_image, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                           target_id, emoji, action, has_image, media_mime, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       ev.id, ev.chatId, ev.senderId, ev.type,
       ev.text ?? null, ev.replyToId ?? null, ev.replyPreview ?? null,
       ev.targetId ?? null, ev.emoji ?? null, ev.action ?? null,
-      ev.image ? 1 : 0, now, now + EVENT_TTL_MS
+      ev.image ? 1 : 0, ev.image?.mime ?? null, now, now + EVENT_TTL_MS
     ),
   ];
 
@@ -527,17 +634,19 @@ async function insertEvent(env, ev) {
     );
   }
 
-  if (ev.image) {
-    stmts.push(
-      env.DB.prepare(
-        `INSERT INTO chat_images (event_id, chat_id, mime, data, size_bytes, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).bind(ev.id, ev.chatId, ev.image.mime, ev.image.data, base64Size(ev.image.data), now)
-    );
-  }
-
   await env.DB.batch(stmts);
   return members;
+}
+
+// 画像・音声の本体を Turso に保存（イベントと同じ期限で消す）
+async function putChatMedia(env, ev, chatId) {
+  await ensureTursoSchema(env);
+  const now = Date.now();
+  await tursoExec(env, [{
+    sql: `INSERT INTO chat_media (event_id, chat_id, mime, data, size_bytes, created_at, expires_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    args: [ev.id, chatId, ev.image.mime, ev.image.data, base64Size(ev.image.data), now, now + EVENT_TTL_MS],
+  }]);
 }
 
 function inviteEvent(chatId, senderId) {
@@ -570,7 +679,7 @@ function publish(env, ctx, members, senderId, ev, title, bodyOverride) {
 
 function pushBody(ev) {
   switch (ev.type) {
-    case "image": return "画像が届きました";
+    case "image": return ev.image?.mime?.startsWith("audio/") ? "ボイスメッセージが届きました" : "画像が届きました";
     case "call": return "通話の招待があります";
     case "invite": return "チャットが始まりました";
     default: return "新しいメッセージ";
@@ -579,11 +688,16 @@ function pushBody(ev) {
 
 async function getChatImage(chatId, eventId, env, me) {
   if (!(await isMember(env, chatId, me.uid))) return fail(403, "forbidden", "このチャットに参加していません");
-  const row = await env.DB.prepare(
+  await ensureTursoSchema(env);
+  const row = await tursoFirst(env, "SELECT mime, data FROM chat_media WHERE event_id = ? AND chat_id = ?", [eventId, chatId]);
+  if (row) return json({ mime: row.mime, data: row.data });
+
+  // v5 以前に D1 へ保存した画像（移行の間だけ）
+  const legacy = await env.DB.prepare(
     "SELECT mime, data FROM chat_images WHERE event_id = ? AND chat_id = ?"
   ).bind(eventId, chatId).first();
-  if (!row) return fail(404, "not_found", "画像が見つかりません");
-  return json({ mime: row.mime, data: row.data });
+  if (!legacy) return fail(404, "not_found", "画像が見つかりません");
+  return json({ mime: legacy.mime, data: legacy.data });
 }
 
 // ---------- 同期・配送 ----------
@@ -595,7 +709,7 @@ async function sync(url, env, me) {
   const rows = (await env.DB.prepare(
     `SELECT r.seq, e.id, e.chat_id, e.sender_id, u.name AS sender_name, u.avatar_updated_at AS sender_avatar_at,
             e.type, e.text, e.reply_to_id, e.reply_preview, e.target_id, e.emoji, e.action,
-            e.has_image, e.created_at
+            e.has_image, e.media_mime, e.created_at
        FROM event_recipients r
        JOIN events e ON e.id = r.event_id
        JOIN users u ON u.uid = e.sender_id
@@ -629,6 +743,11 @@ async function purge(env, eventId) {
     env.DB.prepare("DELETE FROM event_recipients WHERE event_id = ?").bind(eventId),
     env.DB.prepare("DELETE FROM events WHERE id = ?").bind(eventId),
   ]);
+  try {
+    await tursoExec(env, [{ sql: "DELETE FROM chat_media WHERE event_id = ?", args: [eventId] }]);
+  } catch (e) {
+    console.error("turso purge failed (will be swept later)", e);
+  }
 }
 
 // ---------- 端末・リアルタイム・通話 ----------
@@ -671,17 +790,24 @@ async function cleanup(env) {
     env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(now),
     env.DB.prepare("DELETE FROM devices WHERE updated_at < ?").bind(now - DEVICE_TTL_MS),
   ]);
+
+  try {
+    await ensureTursoSchema(env);
+    await tursoExec(env, [{ sql: "DELETE FROM chat_media WHERE expires_at < ?", args: [now] }]);
+  } catch (e) {
+    console.error("turso sweep failed", e);
+  }
 }
 
 // ---------- 共通処理 ----------
 
 // base64 の検証と上限チェック。成功なら { value: { mime, data } }
-function parseImage(img, maxB64) {
-  if (!img || typeof img !== "object") return { error: "画像データがありません" };
-  if (!ALLOWED_MIME.has(img.mime)) return { error: "画像の形式は webp か jpeg のみです" };
+function parseImage(img, maxB64, allowed) {
+  if (!img || typeof img !== "object") return { error: "データがありません" };
+  if (!allowed.has(img.mime)) return { error: "対応していない形式です" };
   const data = img.data;
   if (typeof data !== "string" || data.length === 0 || data.length > maxB64) {
-    return { error: "画像サイズが上限を超えています" };
+    return { error: "サイズが上限を超えています" };
   }
   if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) {
     return { error: "base64 の形式が不正です" };
@@ -701,7 +827,7 @@ async function pushToUser(env, uid, data) {
   const rows = (await env.DB.prepare("SELECT fcm_token FROM devices WHERE uid = ?").bind(uid).all()).results;
   for (const r of rows) {
     const result = await sendFcm(env, r.fcm_token, data);
-    if (result === "unregistered") {
+    if (result.status === "unregistered") {
       await env.DB.prepare("DELETE FROM devices WHERE fcm_token = ?").bind(r.fcm_token).run();
     }
   }
@@ -761,6 +887,7 @@ function toDto(r) {
     emoji: r.emoji,
     action: r.action,
     hasImage: r.has_image === 1,
+    mime: r.media_mime ?? null,
     createdAt: r.created_at,
   };
 }

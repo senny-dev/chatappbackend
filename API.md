@@ -1,4 +1,4 @@
-# lynk API 仕様（apiVersion 5）
+# lynk API 仕様（apiVersion 7）
 
 アプリとサーバーの間の契約です。サーバーを変えるときは、先にこの仕様を更新してください。
 
@@ -6,19 +6,22 @@
 - 認証: `Authorization: Bearer <sessionToken>`（`/health` と `/v1/auth/login` 以外）
 - 形式: JSON（UTF-8）。エラーは `{ "error": "<コード>", "error_description": "<説明>" }`
 - 時刻: ミリ秒の Unix time
-- 画像: base64 文字列で送受信し、D1 に保存（R2 は使わない）
+- 画像・音声: base64 文字列で送受信し、本体は **Turso** に保存（D1 にはメタ情報だけ。R2 は使わない）
 - 暗号化: 本文・画像は端末で暗号化して送る。サーバーは中身を読めない（後述）
 
-## 画像の仕様
+## 画像・音声の仕様
 
 | 種類 | 形式 | 上限（base64の文字数） | 端末側の目安 |
 |---|---|---|---|
-| チャット画像 | `image/webp` または `image/jpeg` | 200,000（約150KB） | 長辺1024px、約110KB以下に圧縮 |
-| アイコン | `image/webp` または `image/jpeg` | 40,000（約30KB） | 長辺256px、約28KB以下に圧縮 |
+| チャット画像 | `image/webp` `image/jpeg` | 1,400,000（約1MB） | 長辺1280px、約600KB以下に圧縮 |
+| アイコン | `image/webp` `image/jpeg` | 400,000（約300KB） | 長辺512px、約200KB以下に圧縮 |
+| 音声 | `audio/mp4`（AAC）`audio/ogg`（Opus）`audio/webm` | 1,500,000（約1.1MB） | AAC 96kbps・最長90秒程度 |
 
 - 形式: `{ "mime": "image/webp", "data": "<base64>" }`（`data` に `data:` 接頭辞は付けない）
-- 上限を超えると `400 invalid_image`。
-- 画像は送信イベントと同じトランザクションで保存する。
+- 上限を超えると `400 invalid_image`。対応していない形式も `400 invalid_image`。
+- 画像・音声の本体は Turso（`chat_media` / `avatars` テーブル）に保存する。サーバーは初回アクセス時にテーブルを作る。
+- 本体の保存は、イベントを作る前に行う。Turso への保存が失敗したらイベントは作られないので、端末は同じ `id` で再送すればよい。
+- 音声メッセージは `type: "image"` のまま送り、`image.mime` が `audio/` で始まるものを音声として扱う（端末は `mime` で判別する）。
 
 ## 共通
 
@@ -153,13 +156,47 @@
 - `readSeq` は、そのメンバーが既読にした最後のイベントの `seq`。
 
 ### POST `/v1/groups`（グループを作る）
-メンバーは友達だけ。作成者を含めて最大30人。
+メンバーは友達だけ。作成者を含めて最大30人。アイコン（任意）は作成と同時に設定できる（v7）。
 ```json
 // request
-{ "name": "週末の集まり", "memberUids": ["<uid>", "<uid>"] }
-// response 201
-{ "chatId": "<uuid>", "name": "週末の集まり", "members": [ { "uid": "...", "name": "...", "avatarUpdatedAt": 0, "readSeq": 0 } ] }
+{ "name": "週末の集まり", "memberUids": ["<uid>", "<uid>"], "avatar": { "mime": "image/jpeg", "data": "<base64>" } }
+// response 201（avatar は省略可）
+{ "chatId": "<uuid>", "name": "週末の集まり", "avatarUpdatedAt": 1767000000000, "members": [ { "uid": "...", "name": "...", "avatarUpdatedAt": 0, "readSeq": 0 } ] }
 ```
+
+### PATCH `/v1/chats/{chatId}`（グループの名前を変える・v7）
+メンバーなら誰でも変えられる。1対1のチャットは `400`。名前は1〜30文字。変わると、メンバー全員に `sync` が届く。
+```json
+// request
+{ "name": "日曜の集まり" }
+// response 200
+{ "ok": true, "name": "日曜の集まり" }
+```
+
+### PUT `/v1/chats/{chatId}/avatar`（グループのアイコンを変える・v7）
+メンバーなら誰でも変えられる。形式とサイズは、アイコンと同じ（最大300KB・webp か jpeg）。
+```json
+// request
+{ "mime": "image/webp", "data": "<base64>" }
+// response 200
+{ "ok": true, "updatedAt": 1767000000000 }
+```
+
+### GET `/v1/chats/{chatId}/avatar`（グループのアイコン・v7）
+メンバーのみ。未設定なら `404`。
+```json
+{ "mime": "image/webp", "data": "<base64>", "updatedAt": 1767000000000 }
+```
+
+### POST `/v1/me/test-push`（通知のテスト・v7）
+自分の登録済みの端末に、テスト通知を送る。FCM の応答をそのまま返す（原因を確かめるため）。
+```json
+// response 200
+{ "ok": true, "devices": [ { "tokenTail": "abcd1234", "status": "ok", "httpStatus": 200, "detail": "" } ] }
+// 端末が無いとき
+{ "ok": false, "devices": [], "hint": "この端末のFCMトークンが登録されていません。アプリを開き直してください" }
+```
+`status` は `ok`・`unregistered`（トークンが無効。サーバーから削除する）・`error`（`detail` に FCM の応答）。
 
 ### POST `/v1/chats/{chatId}/members`（グループにメンバーを追加）
 ```json
@@ -176,6 +213,8 @@
 { "id": "<uuid>", "type": "text", "text": "e1:...", "replyToId": null, "replyPreview": null }
 // image
 { "id": "<uuid>", "type": "image", "image": { "mime": "image/webp", "data": "<base64>" } }
+// voice（音声。mime が audio/mp4 など）
+{ "id": "<uuid>", "type": "image", "image": { "mime": "audio/mp4", "data": "<base64>" } }
 // reaction
 { "id": "<uuid>", "type": "reaction", "targetId": "<messageId>", "emoji": "👍", "action": "add" }
 // delete（自分のメッセージのみ）
@@ -196,9 +235,11 @@
 { "ok": true }
 ```
 相手の端末には `sync` が届き、相手は `/v1/chats` を取り直して「既読」を表示します。
+- v6 で修正：v5 までは、ルーティングの引数のずれで必ず 500 になり、既読が保存されていませんでした。
+- 既読は「読んだ中で一番大きい `seq`」を送ります。`read_seq` は後退しません（古い値で上書きされない）。
 
 ### GET `/v1/chats/{chatId}/events/{eventId}/image`
-チャット画像を返します。メンバーのみ。
+チャット画像・音声を返します。メンバーのみ。
 ```json
 { "mime": "image/webp", "data": "<base64>" }
 ```
@@ -213,7 +254,7 @@
     { "seq": 124, "id": "...", "chatId": "...", "senderId": "...", "senderName": "...",
       "senderAvatarAt": 1767000000000,
       "type": "image", "text": null, "replyToId": null, "replyPreview": null,
-      "targetId": null, "emoji": null, "action": null, "hasImage": true, "createdAt": 1767000000000 }
+      "targetId": null, "emoji": null, "action": null, "hasImage": true, "mime": "image/webp", "createdAt": 1767000000000 }
   ],
   "cursor": 124,
   "hasMore": false
@@ -222,6 +263,7 @@
 - クライアントは `cursor` を保存し、次回の `after` に使います。
 - 自分が送ったイベントは `events` には含まれません（`cursor` は進みます）。
 - `invite` は、チャットが新しく作られたことを表します（端末は `/v1/chats` を取り直す）。
+- `mime` は画像・音声の形式（添付が無いイベントは `null`）。`audio/` で始まれば音声メッセージです（v6 で追加）。
 
 ### POST `/v1/events/{eventId}/ack`
 受け取ったことを通知します。受信者全員が ack すると、イベントと画像をサーバーから削除します。
@@ -261,7 +303,8 @@
 | 受信済みのイベントと画像 | 全員が ack した時点で即削除 |
 | セッション | 30日 |
 | 使われていないFCMトークン | 60日 |
-| アイコン | 本人が変更するまで |
+| アイコン（Turso） | 本人が変更するまで |
+| 画像・音声の本体（Turso） | イベントと同じ（全員が受け取った時点、または7日後に削除） |
 | フレンド申請・友達関係 | 削除まで（自分で取り消すまで） |
 
 ## レスポンスのヘッダー
@@ -276,10 +319,15 @@
 | 0002 | 画像・アイコン（D1 に base64 で保存） |
 | 0003 | 暗号化（`users.public_key`） |
 | 0004 | フレンド申請・グループ・既読（`friend_requests`、`chats.kind`/`name`、`chat_members.read_seq`）。既存の1対1チャットの相手は、承認済みの友達として取り込む |
+| 0006 | グループのアイコン時刻（`chats.avatar_updated_at`）。グループのアイコン本体は Turso の `group_avatars` |
+| 0005 | 画像・音声の本体を Turso へ（`events.media_mime` を追加し、既存の画像から埋める）。D1 の `avatars` / `chat_images` は移行期間の読み出し専用 |
 
 デプロイ前に `npm run db:migrate` を実行します。
 
 ## 互換性の注意
 
 - v5 では `POST /v1/chats`（IDだけで直接チャットを作る経路）を廃止しました。友達は必ず申請・承認で作ります。
+- v7 は v6 と互換の追加（グループの名前・アイコン、テスト送信、一覧の `avatarUpdatedAt`）。
+- v6 は v5 と互換の追加が中心です（`sync` の `mime` 追加、上限の拡大、音声の追加、既読の修正）。
+- 既読の修正が入るので、既読の表示を使うアプリは v6 を前提にしてください。
 - アプリとサーバーは同時に更新してください。

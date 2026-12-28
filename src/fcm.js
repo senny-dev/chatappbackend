@@ -1,8 +1,14 @@
 // FCM HTTP v1 API をサービスアカウントで直接呼ぶ（Firebase Functions は使わない）
 let cached = null; // { token, exp }
 
+// 戻り値：{ status: "ok" | "unregistered" | "error", httpStatus, detail }
 export async function sendFcm(env, fcmToken, data) {
-  const accessToken = await getAccessToken(env);
+  let accessToken;
+  try {
+    accessToken = await getAccessToken(env);
+  } catch (e) {
+    return { status: "error", httpStatus: 0, detail: `access token: ${e.message}` };
+  }
   const res = await fetch(`https://fcm.googleapis.com/v1/projects/${env.FCM_PROJECT_ID}/messages:send`, {
     method: "POST",
     headers: {
@@ -13,11 +19,13 @@ export async function sendFcm(env, fcmToken, data) {
       message: { token: fcmToken, data, android: { priority: "high" } },
     }),
   });
-  if (res.ok) return "ok";
+  if (res.ok) return { status: "ok", httpStatus: res.status, detail: "" };
   const text = await res.text();
-  if (res.status === 404 || text.includes("UNREGISTERED")) return "unregistered";
+  if (res.status === 404 || text.includes("UNREGISTERED")) {
+    return { status: "unregistered", httpStatus: res.status, detail: text.slice(0, 300) };
+  }
   console.error("fcm error", res.status, text);
-  return "error";
+  return { status: "error", httpStatus: res.status, detail: text.slice(0, 300) };
 }
 
 async function getAccessToken(env) {
