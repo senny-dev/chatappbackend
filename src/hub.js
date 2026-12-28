@@ -1,4 +1,9 @@
 // ユーザーごとのWebSocket接続を保持する Durable Object（hibernation API）
+// 送るメッセージは2種類だけ：
+//   "sync"    … 新着イベント・既読の変化（端末は同期APIを呼ぶ）
+//   "friends" … フレンド申請・承認の変化（端末は友達一覧を取り直す）
+const ALLOWED = new Set(["sync", "friends"]);
+
 export class UserHub {
   constructor(state, env) {
     this.state = state;
@@ -7,10 +12,10 @@ export class UserHub {
   async fetch(req) {
     const url = new URL(req.url);
 
-    // 新着があったことを接続中の端末へ知らせる（端末側が同期APIを呼ぶ）
     if (url.pathname === "/notify") {
+      const m = ALLOWED.has(url.searchParams.get("m")) ? url.searchParams.get("m") : "sync";
       for (const ws of this.state.getWebSockets()) {
-        try { ws.send("sync"); } catch {}
+        try { ws.send(m); } catch {}
       }
       return new Response("ok");
     }

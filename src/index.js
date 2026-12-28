@@ -4,7 +4,8 @@ import { buildAgoraToken } from "./agora.js";
 
 export { UserHub } from "./hub.js";
 
-const API_VERSION = 2;
+// apiVersion 5：フレンド申請・グループ・既読（仕様は API.md）
+const API_VERSION = 5;
 const EVENT_TYPES = new Set(["text", "image", "call", "reaction", "delete"]);
 const PUSH_TYPES = new Set(["invite", "text", "image", "call"]);
 const ALLOWED_MIME = new Set(["image/webp", "image/jpeg"]);
@@ -16,6 +17,8 @@ const DEVICE_TTL_MS = 60 * 24 * 60 * 60 * 1000;
 // base64 の文字数上限（D1 の行サイズ・文の長さに収まるよう低めに設定）
 const MAX_CHAT_IMAGE_B64 = 200_000; // 約150KB
 const MAX_AVATAR_B64 = 40_000;      // 約30KB
+const MAX_GROUP_MEMBERS = 30;       // 作成者を含む
+const MAX_GROUP_NAME = 30;
 
 const SECURITY_HEADERS = {
   "content-type": "application/json; charset=utf-8",
@@ -61,7 +64,10 @@ async function route(req, env, ctx) {
   if (p === "/v1/me" && m === "PATCH") return patchMe(req, env, me);
   if (p === "/v1/me/key" && m === "PUT") return putPublicKey(req, env, me);
   if (p === "/v1/me/avatar" && m === "PUT") return putAvatar(req, env, me);
-  if (p === "/v1/chats" && m === "POST") return createChat(req, env, ctx, me);
+  if (p === "/v1/chats" && m === "GET") return listChats(env, me);
+  if (p === "/v1/friends" && m === "GET") return listFriends(env, me);
+  if (p === "/v1/friends/requests" && m === "POST") return sendFriendRequest(req, env, ctx, me);
+  if (p === "/v1/groups" && m === "POST") return createGroup(req, env, ctx, me);
   if (p === "/v1/sync" && m === "GET") return sync(url, env, me);
   if (p === "/v1/devices" && m === "PUT") return registerDevice(req, env, me);
   if (p === "/v1/ws" && m === "GET") return websocket(req, env, me);
@@ -71,6 +77,11 @@ async function route(req, env, ctx) {
   if ((x = p.match(/^\/v1\/users\/([\w-]+)$/)) && m === "GET") return getUser(x[1], env);
   if ((x = p.match(/^\/v1\/users\/([\w-]+)\/avatar$/)) && m === "GET") return getAvatar(x[1], env);
   if ((x = p.match(/^\/v1\/events\/([\w-]+)\/ack$/)) && m === "POST") return ack(x[1], env, me);
+  if ((x = p.match(/^\/v1\/friends\/requests\/([\w-]+)\/accept$/)) && m === "POST") return acceptFriendRequest(x[1], env, ctx, me);
+  if ((x = p.match(/^\/v1\/friends\/requests\/([\w-]+)\/decline$/)) && m === "POST") return declineFriendRequest(x[1], env, me);
+  if ((x = p.match(/^\/v1\/friends\/requests\/([\w-]+)$/)) && m === "DELETE") return cancelFriendRequest(x[1], env, me);
+  if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/members$/)) && m === "POST") return addMembers(req, x[1], env, ctx, me);
+  if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/read$/)) && m === "POST") return markRead(req, x[1], env, me);
   if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/events$/)) && m === "POST") return postEvent(req, x[1], env, ctx, me);
   if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/events\/([\w-]+)\/image$/)) && m === "GET") {
     return getChatImage(x[1], x[2], env, me);
@@ -151,48 +162,278 @@ async function getAvatar(uid, env) {
   return json({ mime: row.mime, data: row.data, updatedAt: row.updated_at });
 }
 
-// ---------- チャット ----------
+// 名前変更（1〜20文字）
+async function patchMe(req, env, me) {
+  const b = await readJson(req);
+  const name = typeof b?.name === "string" ? b.name.trim() : "";
+  if (!name || name.length > 20) return fail(400, "invalid_request", "名前は1〜20文字で入力してください");
+  await env.DB.prepare("UPDATE users SET name = ? WHERE uid = ?").bind(name, me.uid).run();
+  return json({ ok: true, name });
+}
 
-async function createChat(req, env, ctx, me) {
-  const body = await readJson(req);
-  const code = String(body?.inviteCode ?? "").trim().toUpperCase();
+// 相手の名前・アイコン更新時刻・公開鍵
+async function getUser(uid, env) {
+  const row = await env.DB.prepare("SELECT uid, name, avatar_updated_at, public_key FROM users WHERE uid = ?").bind(uid).first();
+  if (!row) return fail(404, "not_found", "ユーザーが見つかりません");
+  return json({ uid: row.uid, name: row.name, avatarUpdatedAt: row.avatar_updated_at, publicKey: row.public_key });
+}
+
+// 公開鍵の登録（X25519 の公開鍵は 32 バイト → base64 は 44 文字）
+async function putPublicKey(req, env, me) {
+  const b = await readJson(req);
+  const key = typeof b?.publicKey === "string" ? b.publicKey : "";
+  if (key.length !== 44 || !/^[A-Za-z0-9+/]{43}=$/.test(key)) {
+    return fail(400, "invalid_key", "公開鍵の形式が不正です");
+  }
+  await env.DB.prepare("UPDATE users SET public_key = ? WHERE uid = ?").bind(key, me.uid).run();
+  return json({ ok: true });
+}
+
+// ---------- フレンド申請（リアルタイム） ----------
+
+// 一覧：友達（承認済み）・届いている申請・送った申請
+async function listFriends(env, me) {
+  const friends = (await env.DB.prepare(
+    `SELECT u.uid, u.name, u.avatar_updated_at AS avatarAt,
+            (SELECT a.chat_id FROM chat_members a
+               JOIN chat_members b ON b.chat_id = a.chat_id
+               JOIN chats c ON c.id = a.chat_id
+              WHERE c.kind = 'dm' AND a.uid = ? AND b.uid = u.uid LIMIT 1) AS chatId
+       FROM friend_requests f
+       JOIN users u ON u.uid = CASE WHEN f.from_uid = ? THEN f.to_uid ELSE f.from_uid END
+      WHERE f.status = 'accepted' AND (f.from_uid = ? OR f.to_uid = ?)
+      ORDER BY u.name`
+  ).bind(me.uid, me.uid, me.uid, me.uid).all()).results;
+
+  const incoming = (await env.DB.prepare(
+    `SELECT f.id, u.uid, u.name, u.avatar_updated_at AS avatarAt, f.created_at AS createdAt
+       FROM friend_requests f JOIN users u ON u.uid = f.from_uid
+      WHERE f.to_uid = ? AND f.status = 'pending'
+      ORDER BY f.created_at DESC`
+  ).bind(me.uid).all()).results;
+
+  const outgoing = (await env.DB.prepare(
+    `SELECT f.id, u.uid, u.name, u.avatar_updated_at AS avatarAt, f.created_at AS createdAt
+       FROM friend_requests f JOIN users u ON u.uid = f.to_uid
+      WHERE f.from_uid = ? AND f.status = 'pending'
+      ORDER BY f.created_at DESC`
+  ).bind(me.uid).all()).results;
+
+  return json({ friends, incoming, outgoing });
+}
+
+// 招待IDで申請する。相手からも申請が来ていれば、その場で友達になる
+async function sendFriendRequest(req, env, ctx, me) {
+  const b = await readJson(req);
+  const code = String(b?.inviteCode ?? "").trim().toUpperCase();
   if (!code) return fail(400, "invalid_request", "IDを入力してください");
 
-  const partner = await env.DB.prepare(
-    "SELECT uid, name, avatar_updated_at FROM users WHERE invite_code = ?"
-  ).bind(code).first();
-  if (!partner) return fail(404, "not_found", "IDが見つかりません");
-  if (partner.uid === me.uid) return fail(400, "invalid_request", "自分とはチャットできません");
+  const target = await env.DB.prepare("SELECT uid, name FROM users WHERE invite_code = ?").bind(code).first();
+  if (!target) return fail(404, "not_found", "IDが見つかりません");
+  if (target.uid === me.uid) return fail(400, "invalid_request", "自分には申請できません");
 
-  const partnerInfo = {
-    chatId: null,
-    partnerUid: partner.uid,
-    partnerName: partner.name,
-    partnerAvatarAt: partner.avatar_updated_at,
-  };
+  const rows = (await env.DB.prepare(
+    `SELECT id, from_uid, to_uid, status FROM friend_requests
+      WHERE (from_uid = ? AND to_uid = ?) OR (from_uid = ? AND to_uid = ?)`
+  ).bind(me.uid, target.uid, target.uid, me.uid).all()).results;
 
-  const existing = await env.DB.prepare(
-    `SELECT a.chat_id FROM chat_members a
-       JOIN chat_members b ON a.chat_id = b.chat_id
-      WHERE a.uid = ? AND b.uid = ? LIMIT 1`
-  ).bind(me.uid, partner.uid).first();
-  if (existing) {
-    return json({ ...partnerInfo, chatId: existing.chat_id, created: false });
+  if (rows.some((r) => r.status === "accepted")) {
+    return json({ status: "friends", chatId: await dmChatId(env, me.uid, target.uid) });
+  }
+  const theirs = rows.find((r) => r.from_uid === target.uid && r.status === "pending");
+  if (theirs) {
+    const chatId = await acceptRow(env, ctx, theirs, me.name);
+    return json({ status: "friends", chatId });
+  }
+  const mine = rows.find((r) => r.from_uid === me.uid && r.status === "pending");
+  if (mine) return json({ status: "pending", id: mine.id });
+
+  // 新規、または以前「拒否」された申請を出し直す
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO friend_requests (id, from_uid, to_uid, status, created_at, updated_at)
+     VALUES (?, ?, ?, 'pending', ?, ?)
+     ON CONFLICT (from_uid, to_uid) DO UPDATE SET
+       id = excluded.id, status = 'pending', created_at = excluded.created_at, updated_at = excluded.updated_at`
+  ).bind(id, me.uid, target.uid, now, now).run();
+
+  ctx.waitUntil(
+    Promise.allSettled([
+      notifyUser(env, target.uid, "friends"),
+      pushToUser(env, target.uid, { title: me.name, body: "フレンド申請が届きました", type: "friend_request", chatId: "" }),
+    ])
+  );
+  return json({ status: "pending", id }, 201);
+}
+
+async function acceptFriendRequest(id, env, ctx, me) {
+  const row = await env.DB.prepare(
+    "SELECT id, from_uid, to_uid, status FROM friend_requests WHERE id = ? AND to_uid = ? AND status = 'pending'"
+  ).bind(id, me.uid).first();
+  if (!row) return fail(404, "not_found", "申請が見つかりません");
+  const chatId = await acceptRow(env, ctx, row, me.name);
+  return json({ ok: true, chatId });
+}
+
+async function declineFriendRequest(id, env, me) {
+  const r = await env.DB.prepare(
+    "UPDATE friend_requests SET status = 'declined', updated_at = ? WHERE id = ? AND to_uid = ? AND status = 'pending'"
+  ).bind(Date.now(), id, me.uid).run();
+  if (!r.meta?.changes) return fail(404, "not_found", "申請が見つかりません");
+  return json({ ok: true });
+}
+
+// 送った申請の取り消し
+async function cancelFriendRequest(id, env, me) {
+  const r = await env.DB.prepare(
+    "DELETE FROM friend_requests WHERE id = ? AND from_uid = ? AND status = 'pending'"
+  ).bind(id, me.uid).run();
+  if (!r.meta?.changes) return fail(404, "not_found", "申請が見つかりません");
+  return json({ ok: true });
+}
+
+// 申請を承認：友達にして、1対1チャットを用意する（両者に招待イベントが届く）
+async function acceptRow(env, ctx, row, acceptorName) {
+  await env.DB.prepare("UPDATE friend_requests SET status = 'accepted', updated_at = ? WHERE id = ?")
+    .bind(Date.now(), row.id).run();
+  const { chatId, created } = await ensureDmChat(env, row.from_uid, row.to_uid);
+  if (created) {
+    const ev = inviteEvent(chatId, row.to_uid);
+    const members = await insertEvent(env, ev);
+    publish(env, ctx, members, row.to_uid, ev, acceptorName);
+  }
+  ctx.waitUntil(notifyUser(env, row.from_uid, "friends").catch(() => {}));
+  return chatId;
+}
+
+async function areFriends(env, a, b) {
+  const row = await env.DB.prepare(
+    `SELECT 1 AS ok FROM friend_requests WHERE status = 'accepted'
+        AND ((from_uid = ? AND to_uid = ?) OR (from_uid = ? AND to_uid = ?))`
+  ).bind(a, b, b, a).first();
+  return !!row;
+}
+
+// ---------- チャット一覧・既読 ----------
+
+// 自分のチャット一覧（メンバーの名前・アイコン・既読位置つき）。端末はこれを正として同期する
+async function listChats(env, me) {
+  const chats = (await env.DB.prepare(
+    `SELECT c.id, c.kind, c.name FROM chats c
+       JOIN chat_members m ON m.chat_id = c.id
+      WHERE m.uid = ?
+      ORDER BY c.created_at DESC`
+  ).bind(me.uid).all()).results;
+
+  const rows = (await env.DB.prepare(
+    `SELECT m.chat_id AS chatId, u.uid, u.name, u.avatar_updated_at AS avatarAt, m.read_seq AS readSeq
+       FROM chat_members m JOIN users u ON u.uid = m.uid
+      WHERE m.chat_id IN (SELECT chat_id FROM chat_members WHERE uid = ?)`
+  ).bind(me.uid).all()).results;
+
+  const byChat = new Map();
+  for (const r of rows) {
+    if (!byChat.has(r.chatId)) byChat.set(r.chatId, []);
+    byChat.get(r.chatId).push({ uid: r.uid, name: r.name, avatarUpdatedAt: r.avatarAt, readSeq: r.readSeq });
+  }
+  return json({
+    chats: chats.map((c) => ({
+      chatId: c.id,
+      kind: c.kind,
+      name: c.name,
+      members: byChat.get(c.id) ?? [],
+    })),
+  });
+}
+
+// 既読：自分がここまで読んだ（seq 以下）。相手の画面に「既読」として出る
+async function markRead(req, chatId, env, ctx, me) {
+  if (!(await isMember(env, chatId, me.uid))) return fail(403, "forbidden", "このチャットに参加していません");
+  const b = await readJson(req);
+  const seq = Number(b?.seq);
+  if (!Number.isInteger(seq) || seq < 0) return fail(400, "invalid_request", "seq が不正です");
+
+  await env.DB.prepare("UPDATE chat_members SET read_seq = MAX(read_seq, ?) WHERE chat_id = ? AND uid = ?")
+    .bind(seq, chatId, me.uid).run();
+
+  // 相手の端末に「既読が変わった」と知らせる（相手は同期APIで既読を取り直す）
+  const others = (await env.DB.prepare("SELECT uid FROM chat_members WHERE chat_id = ? AND uid <> ?")
+    .bind(chatId, me.uid).all()).results.map((r) => r.uid);
+  ctx.waitUntil(Promise.allSettled(others.map((uid) => notifyUser(env, uid, "sync"))));
+  return json({ ok: true });
+}
+
+// ---------- グループ ----------
+
+// グループを作る（メンバーは友達だけ）
+async function createGroup(req, env, ctx, me) {
+  const b = await readJson(req);
+  const name = typeof b?.name === "string" ? b.name.trim() : "";
+  if (!name || name.length > MAX_GROUP_NAME) return fail(400, "invalid_request", "グループ名は1〜30文字で入力してください");
+
+  const uids = uniqueUids(b?.memberUids, me.uid);
+  if (uids.length < 1) return fail(400, "invalid_request", "メンバーを1人以上選んでください");
+  if (uids.length + 1 > MAX_GROUP_MEMBERS) return fail(400, "invalid_request", `メンバーは最大${MAX_GROUP_MEMBERS}人です`);
+  for (const uid of uids) {
+    if (!(await areFriends(env, me.uid, uid))) return fail(403, "forbidden", "友達だけをグループに追加できます");
   }
 
   const chatId = crypto.randomUUID();
+  const now = Date.now();
   await env.DB.batch([
-    env.DB.prepare("INSERT INTO chats (id, created_at) VALUES (?, ?)").bind(chatId, Date.now()),
-    env.DB.prepare("INSERT INTO chat_members (chat_id, uid) VALUES (?, ?), (?, ?)")
-      .bind(chatId, me.uid, chatId, partner.uid),
+    env.DB.prepare("INSERT INTO chats (id, created_at, kind, name) VALUES (?, ?, 'group', ?)").bind(chatId, now, name),
+    ...[me.uid, ...uids].map((uid) =>
+      env.DB.prepare("INSERT INTO chat_members (chat_id, uid) VALUES (?, ?)").bind(chatId, uid)
+    ),
   ]);
 
-  const ev = { id: crypto.randomUUID(), chatId, senderId: me.uid, type: "invite" };
+  const ev = inviteEvent(chatId, me.uid);
   const members = await insertEvent(env, ev);
-  publish(env, ctx, members, me.uid, ev, me.name);
+  publish(env, ctx, members, me.uid, ev, name, "グループに招待されました");
 
-  return json({ ...partnerInfo, chatId, created: true }, 201);
+  return json({ chatId, name, members: await membersOf(env, chatId) }, 201);
 }
+
+// グループにメンバーを追加（友達だけ）
+async function addMembers(req, chatId, env, ctx, me) {
+  if (!(await isMember(env, chatId, me.uid))) return fail(403, "forbidden", "このチャットに参加していません");
+  const chat = await env.DB.prepare("SELECT kind, name FROM chats WHERE id = ?").bind(chatId).first();
+  if (!chat || chat.kind !== "group") return fail(400, "invalid_request", "グループではありません");
+
+  const b = await readJson(req);
+  const uids = uniqueUids(b?.uids, me.uid);
+  if (uids.length < 1) return fail(400, "invalid_request", "追加するメンバーを選んでください");
+
+  const current = (await env.DB.prepare("SELECT uid FROM chat_members WHERE chat_id = ?").bind(chatId).all())
+    .results.map((r) => r.uid);
+  const fresh = uids.filter((u) => !current.includes(u));
+  if (current.length + fresh.length > MAX_GROUP_MEMBERS) return fail(400, "invalid_request", `メンバーは最大${MAX_GROUP_MEMBERS}人です`);
+  for (const uid of fresh) {
+    if (!(await areFriends(env, me.uid, uid))) return fail(403, "forbidden", "友達だけをグループに追加できます");
+  }
+
+  if (fresh.length > 0) {
+    await env.DB.batch(
+      fresh.map((uid) => env.DB.prepare("INSERT INTO chat_members (chat_id, uid) VALUES (?, ?)").bind(chatId, uid))
+    );
+    const ev = inviteEvent(chatId, me.uid);
+    const members = await insertEvent(env, ev);
+    publish(env, ctx, members, me.uid, ev, chat.name, "メンバーが追加されました");
+  }
+  return json({ added: fresh, members: await membersOf(env, chatId) });
+}
+
+async function membersOf(env, chatId) {
+  const rows = (await env.DB.prepare(
+    `SELECT u.uid, u.name, u.avatar_updated_at AS avatarAt, m.read_seq AS readSeq
+       FROM chat_members m JOIN users u ON u.uid = m.uid
+      WHERE m.chat_id = ? ORDER BY u.name`
+  ).bind(chatId).all()).results;
+  return rows.map((r) => ({ uid: r.uid, name: r.name, avatarUpdatedAt: r.avatarAt, readSeq: r.readSeq }));
+}
+
+// ---------- メッセージ ----------
 
 async function postEvent(req, chatId, env, ctx, me) {
   if (!(await isMember(env, chatId, me.uid))) return fail(403, "forbidden", "このチャットに参加していません");
@@ -245,7 +486,14 @@ async function postEvent(req, chatId, env, ctx, me) {
   }
 
   const members = await insertEvent(env, ev);
-  publish(env, ctx, members, me.uid, ev, me.name);
+
+  // 通知の見出し：グループならグループ名、1対1なら送信者名
+  const chat = await env.DB.prepare("SELECT kind, name FROM chats WHERE id = ?").bind(chatId).first();
+  if (chat?.kind === "group") {
+    publish(env, ctx, members, me.uid, ev, chat.name, `${me.name}: 新しいメッセージ`);
+  } else {
+    publish(env, ctx, members, me.uid, ev, me.name);
+  }
 
   const row = await env.DB.prepare("SELECT seq FROM events WHERE id = ?").bind(b.id).first();
   return json({ ok: true, seq: row.seq }, 201);
@@ -292,20 +540,28 @@ async function insertEvent(env, ev) {
   return members;
 }
 
-function publish(env, ctx, members, senderId, ev, senderName) {
+function inviteEvent(chatId, senderId) {
+  return {
+    id: crypto.randomUUID(), chatId, senderId, type: "invite",
+    text: null, replyToId: null, replyPreview: null, targetId: null, emoji: null, action: null, image: null,
+  };
+}
+
+// 送信者以外のメンバーへ：WebSocket の通知と、FCM の通知
+function publish(env, ctx, members, senderId, ev, title, bodyOverride) {
   const data = {
-    title: senderName,
-    body: pushBody(ev),
+    title,
+    body: bodyOverride ?? pushBody(ev),
     chatId: ev.chatId,
     eventId: ev.id,
     type: ev.type,
   };
   ctx.waitUntil(
-    Promise.all(
+    Promise.allSettled(
       members
         .filter((uid) => uid !== senderId)
         .map(async (uid) => {
-          await notifyHub(env, uid);
+          await notifyUser(env, uid, "sync");
           if (PUSH_TYPES.has(ev.type)) await pushToUser(env, uid, data);
         })
     )
@@ -417,35 +673,6 @@ async function cleanup(env) {
   ]);
 }
 
-// ---------- プロフィール ----------
-
-// 名前変更（1〜20文字）
-async function patchMe(req, env, me) {
-  const b = await readJson(req);
-  const name = typeof b?.name === "string" ? b.name.trim() : "";
-  if (!name || name.length > 20) return fail(400, "invalid_request", "名前は1〜20文字で入力してください");
-  await env.DB.prepare("UPDATE users SET name = ? WHERE uid = ?").bind(name, me.uid).run();
-  return json({ ok: true, name });
-}
-
-// 友達の名前・アイコン更新時刻を取得（友達タブで使う）
-async function getUser(uid, env) {
-  const row = await env.DB.prepare("SELECT uid, name, avatar_updated_at, public_key FROM users WHERE uid = ?").bind(uid).first();
-  if (!row) return fail(404, "not_found", "ユーザーが見つかりません");
-  return json({ uid: row.uid, name: row.name, avatarUpdatedAt: row.avatar_updated_at, publicKey: row.public_key });
-}
-
-// 公開鍵の登録（X25519 の公開鍵は 32 バイト → base64 は 44 文字）
-async function putPublicKey(req, env, me) {
-  const b = await readJson(req);
-  const key = typeof b?.publicKey === "string" ? b.publicKey : "";
-  if (key.length !== 44 || !/^[A-Za-z0-9+/]{43}=$/.test(key)) {
-    return fail(400, "invalid_key", "公開鍵の形式が不正です");
-  }
-  await env.DB.prepare("UPDATE users SET public_key = ? WHERE uid = ?").bind(key, me.uid).run();
-  return json({ ok: true });
-}
-
 // ---------- 共通処理 ----------
 
 // base64 の検証と上限チェック。成功なら { value: { mime, data } }
@@ -464,9 +691,10 @@ function parseImage(img, maxB64) {
 
 const base64Size = (b64) => Math.floor((b64.length * 3) / 4) - (b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0);
 
-async function notifyHub(env, uid) {
+// 相手（ユーザー）の接続へ知らせる。msg は "sync" または "friends"
+async function notifyUser(env, uid, msg = "sync") {
   const stub = env.USER_HUB.get(env.USER_HUB.idFromName(uid));
-  await stub.fetch("https://hub/notify", { method: "POST" });
+  await stub.fetch(`https://hub/notify?m=${msg}`, { method: "POST" });
 }
 
 async function pushToUser(env, uid, data) {
@@ -482,6 +710,39 @@ async function pushToUser(env, uid, data) {
 async function isMember(env, chatId, uid) {
   const row = await env.DB.prepare("SELECT 1 FROM chat_members WHERE chat_id = ? AND uid = ?").bind(chatId, uid).first();
   return !!row;
+}
+
+// 2人の1対1チャット（無ければ作る）
+async function dmChatId(env, a, b) {
+  const row = await env.DB.prepare(
+    `SELECT a.chat_id AS chatId FROM chat_members a
+       JOIN chat_members b ON b.chat_id = a.chat_id
+       JOIN chats c ON c.id = a.chat_id
+      WHERE c.kind = 'dm' AND a.uid = ? AND b.uid = ? LIMIT 1`
+  ).bind(a, b).first();
+  return row ? row.chatId : null;
+}
+
+async function ensureDmChat(env, a, b) {
+  const existing = await dmChatId(env, a, b);
+  if (existing) return { chatId: existing, created: false };
+  const chatId = crypto.randomUUID();
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO chats (id, created_at, kind) VALUES (?, ?, 'dm')").bind(chatId, Date.now()),
+    env.DB.prepare("INSERT INTO chat_members (chat_id, uid) VALUES (?, ?), (?, ?)").bind(chatId, a, chatId, b),
+  ]);
+  return { chatId, created: true };
+}
+
+// 配列の uid を、重複・自分・不正な値を除いて返す（最大60件）
+function uniqueUids(list, me) {
+  if (!Array.isArray(list)) return [];
+  const set = new Set();
+  for (const u of list) {
+    if (typeof u === "string" && u && u !== me && u.length <= 64) set.add(u);
+    if (set.size >= 60) break;
+  }
+  return [...set];
 }
 
 function toDto(r) {

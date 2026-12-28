@@ -1,12 +1,13 @@
-# ChatApp API 仕様（apiVersion 2）
+# lynk API 仕様（apiVersion 5）
 
 アプリとサーバーの間の契約です。サーバーを変えるときは、先にこの仕様を更新してください。
 
-- ベースURL: `https://chatapp-api.<subdomain>.workers.dev`（環境ごとに変わる）
+- ベースURL: `https://chatappbackend.<subdomain>.workers.dev`（本番。Android の `CHAT_API_BASE` と一致させる）
 - 認証: `Authorization: Bearer <sessionToken>`（`/health` と `/v1/auth/login` 以外）
 - 形式: JSON（UTF-8）。エラーは `{ "error": "<コード>", "error_description": "<説明>" }`
 - 時刻: ミリ秒の Unix time
-- 画像: **base64 文字列で送受信し、D1 に保存**（R2 は使わない）
+- 画像: base64 文字列で送受信し、D1 に保存（R2 は使わない）
+- 暗号化: 本文・画像は端末で暗号化して送る。サーバーは中身を読めない（後述）
 
 ## 画像の仕様
 
@@ -17,7 +18,7 @@
 
 - 形式: `{ "mime": "image/webp", "data": "<base64>" }`（`data` に `data:` 接頭辞は付けない）
 - 上限を超えると `400 invalid_image`。
-- 画像は送信イベントと同じトランザクションで保存するため、イベントだけ残って画像がないことはありません。
+- 画像は送信イベントと同じトランザクションで保存する。
 
 ## 共通
 
@@ -40,7 +41,17 @@
 { "uid": "<sub>", "name": "...", "avatarUpdatedAt": 1767000000000 }
 ```
 
+### PATCH `/v1/me`
+名前を変更（1〜20文字）。
+```json
+// request
+{ "name": "新しい名前" }
+// response 200
+{ "ok": true, "name": "新しい名前" }
+```
+
 ### PUT `/v1/me/avatar`
+アイコンを設定する。
 ```json
 // request
 { "mime": "image/webp", "data": "<base64>" }
@@ -54,41 +65,137 @@
 ```
 アイコン未設定なら `404`。
 
+### GET `/v1/users/{uid}`
+相手の名前・アイコン更新時刻・公開鍵。
+```json
+{ "uid": "...", "name": "...", "avatarUpdatedAt": 1767000000000, "publicKey": "<44文字の base64>" }
+```
+
+### PUT `/v1/me/key`
+端末の公開鍵（X25519、32バイトを base64）を登録する。秘密鍵は送らない。
+```json
+{ "publicKey": "<44文字の base64>" }
+```
+
 ### PUT `/v1/devices`
 ```json
 { "fcmToken": "..." }
 ```
 
-## チャット
+## フレンド申請（v5）
 
-### POST `/v1/chats`
-相手の招待IDでチャットを作成します。既にあれば既存のものを返します（`created: false`）。
+招待IDで「申請」し、相手が承認すると友達になります。承認の時点で1対1チャットが作られます。
+申請・承認は、相手の端末に WebSocket の `friends` で即座に知らされます。
+
+### GET `/v1/friends`
+```json
+{
+  "friends":  [ { "uid": "...", "name": "...", "avatarAt": 1767000000000, "chatId": "<uuid>" } ],
+  "incoming": [ { "id": "<requestId>", "uid": "...", "name": "...", "avatarAt": 0, "createdAt": 1767000000000 } ],
+  "outgoing": [ { "id": "<requestId>", "uid": "...", "name": "...", "avatarAt": 0, "createdAt": 1767000000000 } ]
+}
+```
+- `friends`: 承認済みの友達。`chatId` は1対1チャットのID（無ければ `null`）。
+- `incoming`: 相手から届いている、未承認の申請。
+- `outgoing`: 自分が送った、未承認の申請。
+
+### POST `/v1/friends/requests`
 ```json
 // request
 { "inviteCode": "ABCD2345" }
-// response 201（新規）/ 200（既存）
-{ "chatId": "<uuid>", "partnerUid": "...", "partnerName": "...", "partnerAvatarAt": 1767000000000, "created": true }
+// response
+// 201 … 申請を送った（新規）     { "status": "pending", "id": "<requestId>" }
+// 200 … 既に申請中               { "status": "pending", "id": "<requestId>" }
+// 200 … 友達になった（既に友達、または相手の申請をその場で承認）
+//                                { "status": "friends", "chatId": "<uuid>" }
 ```
-`partnerAvatarAt` が端末に保存済みの値と違えば、`/v1/users/{partnerUid}/avatar` で取り直してください。
+- 相手が自分に申請済みなら、そのまま友達になる。
+- 以前「拒否」された相手にも、もう一度申請できる。
+- 相手には `friends` の通知と、FCM（`type: friend_request`）が届く。
+
+### POST `/v1/friends/requests/{requestId}/accept`
+届いた申請を承認する。承認者の端末と申請者の端末に、1対1チャットの招待（`invite`）が届く。
+```json
+{ "ok": true, "chatId": "<uuid>" }
+```
+
+### POST `/v1/friends/requests/{requestId}/decline`
+届いた申請を拒否する。相手には知らせない。
+```json
+{ "ok": true }
+```
+
+### DELETE `/v1/friends/requests/{requestId}`
+自分が送った申請を取り消す。
+```json
+{ "ok": true }
+```
+
+## チャット
+
+### GET `/v1/chats`
+自分が参加しているチャットの一覧。端末はこれを正として、チャットとメンバーの情報を同期する。
+```json
+{
+  "chats": [
+    {
+      "chatId": "<uuid>",
+      "kind": "dm",
+      "name": null,
+      "members": [
+        { "uid": "...", "name": "...", "avatarUpdatedAt": 1767000000000, "readSeq": 124 }
+      ]
+    }
+  ]
+}
+```
+- `kind` は `dm`（1対1）または `group`（グループ）。グループは `name` にグループ名が入る。
+- `readSeq` は、そのメンバーが既読にした最後のイベントの `seq`。
+
+### POST `/v1/groups`（グループを作る）
+メンバーは友達だけ。作成者を含めて最大30人。
+```json
+// request
+{ "name": "週末の集まり", "memberUids": ["<uid>", "<uid>"] }
+// response 201
+{ "chatId": "<uuid>", "name": "週末の集まり", "members": [ { "uid": "...", "name": "...", "avatarUpdatedAt": 0, "readSeq": 0 } ] }
+```
+
+### POST `/v1/chats/{chatId}/members`（グループにメンバーを追加）
+```json
+// request
+{ "uids": ["<uid>"] }
+// response 200
+{ "added": ["<uid>"], "members": [ ... ] }
+```
 
 ### POST `/v1/chats/{chatId}/events`
 メッセージ・画像・リアクション・削除・通話を送信します。`id` は端末で生成したUUIDで、再送しても二重登録されません。
 ```json
-// text
-{ "id": "<uuid>", "type": "text", "text": "こんにちは", "replyToId": null, "replyPreview": null }
+// text（1対1は e1:、グループは g1: で始まる暗号文）
+{ "id": "<uuid>", "type": "text", "text": "e1:...", "replyToId": null, "replyPreview": null }
 // image
 { "id": "<uuid>", "type": "image", "image": { "mime": "image/webp", "data": "<base64>" } }
 // reaction
 { "id": "<uuid>", "type": "reaction", "targetId": "<messageId>", "emoji": "👍", "action": "add" }
 // delete（自分のメッセージのみ）
 { "id": "<uuid>", "type": "delete", "targetId": "<messageId>" }
-// call
-{ "id": "<uuid>", "type": "call", "text": "c_<uuid>" }
+// call（1対1のみ）
+{ "id": "<uuid>", "type": "call", "text": "e1:..." }
 // response
 { "ok": true, "seq": 123 }
 ```
 - `type` は `text` `image` `call` `reaction` `delete` のいずれか。
 - 同じ `id` を再送すると `{ "ok": true, "seq": ..., "replayed": true }` が返ります。
+
+### POST `/v1/chats/{chatId}/read`（既読）
+```json
+// request：ここまで読んだ（その seq 以下のイベントを読んだ）
+{ "seq": 130 }
+// response
+{ "ok": true }
+```
+相手の端末には `sync` が届き、相手は `/v1/chats` を取り直して「既読」を表示します。
 
 ### GET `/v1/chats/{chatId}/events/{eventId}/image`
 チャット画像を返します。メンバーのみ。
@@ -114,13 +221,15 @@
 ```
 - クライアントは `cursor` を保存し、次回の `after` に使います。
 - 自分が送ったイベントは `events` には含まれません（`cursor` は進みます）。
-- `senderAvatarAt` は送信者のアイコンの更新時刻です。端末の値と違えば、アイコンを取り直してください。
+- `invite` は、チャットが新しく作られたことを表します（端末は `/v1/chats` を取り直す）。
 
 ### POST `/v1/events/{eventId}/ack`
 受け取ったことを通知します。受信者全員が ack すると、イベントと画像をサーバーから削除します。
 
 ### GET `/v1/ws`（WebSocket）
-接続中に新着があると、テキスト `sync` を送ります。受け取ったら `/v1/sync` を呼んでください。
+接続中に、次のテキストを送ります。
+- `sync` … 新着イベント・既読の変化。`/v1/sync` と `/v1/chats` を呼んでください。
+- `friends` … フレンド申請・承認の変化。`/v1/friends` を呼んでください。
 
 ## 通話
 
@@ -128,6 +237,21 @@
 ```json
 { "token": "..." }
 ```
+
+## 本文・画像の暗号化
+
+- 本文（`text`）：`e1:` で始まる暗号文（1対1）、または `g1:` で始まる暗号文（グループ）。サーバーは中身を読めません。
+- 1対1の鍵：X25519 で作った共有秘密から HKDF-SHA256（情報にチャットIDを含む）で導き、AES-256-GCM で暗号化。
+- グループの鍵：作成者がランダムな 32 バイトを作り、各メンバーとの1対1チャットの中で、暗号化して配ります（本文の種類 `k: "gkey"`）。以後、グループの本文はこの鍵で `g1:` として暗号化します。
+- 本文が8000文字を超えると `400 too_large` で拒否します（切り詰めはしません）。
+- 通知の本文は汎用文（「新しいメッセージ」）です。平文は含みません。
+- 画像の `data` は、端末で暗号化したバイト列を base64 にしたものです。`mime` は元の画像の形式です。
+
+## 消えるメッセージ
+
+- サーバーは消えるメッセージの設定も期限も持ちません。
+- 時間の設定は、暗号化した制御メッセージ（`{"k":"ctrl","disappear":秒}`）で相手に送り、受け取った端末がローカルに保存します。
+- メッセージの削除は、各端末のローカルで行います。
 
 ## 保持期間
 
@@ -137,50 +261,25 @@
 | 受信済みのイベントと画像 | 全員が ack した時点で即削除 |
 | セッション | 30日 |
 | 使われていないFCMトークン | 60日 |
-| アイコン | 本人が変更・削除するまで |
+| アイコン | 本人が変更するまで |
+| フレンド申請・友達関係 | 削除まで（自分で取り消すまで） |
 
-## プロフィール（追加分）
+## レスポンスのヘッダー
 
-### PATCH `/v1/me`
-名前を変更します（1〜20文字）。
-```json
-// request
-{ "name": "新しい名前" }
-// response 200
-{ "ok": true, "name": "新しい名前" }
-```
-
-### GET `/v1/users/{uid}`
-友達の名前とアイコンの更新時刻を取得します。
-```json
-{ "uid": "...", "name": "...", "avatarUpdatedAt": 1767000000000 }
-```
-DB の変更はありません（migration の追加は不要）。
-
-## v4：暗号化とセキュリティ
-
-### PUT `/v1/me/key`
-端末の公開鍵（X25519、32バイトを base64）を登録します。秘密鍵は送りません。
-```json
-{ "publicKey": "<44文字の base64>" }
-```
-
-### 本文の扱い
-- `text` フィールドは、端末で暗号化した文字列（`e1:` で始まる）です。サーバーは中身を読めません。
-- 本文が8000文字を超えると `400 too_large` で拒否します（切り詰めはしません）。
-- 通知の本文は汎用文（「新しいメッセージ」）です。平文は含みません。
-
-### 画像
-- `image.data` は、端末で暗号化したバイト列を base64 にしたものです。`mime` は元の画像の形式です。
-
-### 消えるメッセージ
-- サーバーは消えるメッセージの設定も期限も持ちません。
-- 時間の設定は、暗号化した制御メッセージ（`{"k":"ctrl","disappear":秒}`）で相手に送り、受け取った端末がローカルに保存します。
-- メッセージの削除は、各端末のローカルで行います。
-
-### レスポンスのヘッダー
 すべての応答に `cache-control: no-store`、`x-content-type-options: nosniff`、`x-frame-options: DENY`、`strict-transport-security`、`referrer-policy: no-referrer` を付けます。
 
-### 注意
-- v4 では、暗号化していない古いクライアントの本文は復号できません。アプリとサーバーを同時に更新してください。
-- DB の変更：`migrations/0003_e2ee.sql`（`users.public_key` の追加）。デプロイ前に `npm run db:migrate` を実行します。
+## マイグレーション（DB）
+
+| 番号 | 内容 |
+|---|---|
+| 0001 | 初期（ユーザー・セッション・チャット・イベント） |
+| 0002 | 画像・アイコン（D1 に base64 で保存） |
+| 0003 | 暗号化（`users.public_key`） |
+| 0004 | フレンド申請・グループ・既読（`friend_requests`、`chats.kind`/`name`、`chat_members.read_seq`）。既存の1対1チャットの相手は、承認済みの友達として取り込む |
+
+デプロイ前に `npm run db:migrate` を実行します。
+
+## 互換性の注意
+
+- v5 では `POST /v1/chats`（IDだけで直接チャットを作る経路）を廃止しました。友達は必ず申請・承認で作ります。
+- アプリとサーバーは同時に更新してください。
