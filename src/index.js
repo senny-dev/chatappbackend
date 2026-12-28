@@ -17,11 +17,16 @@ const DEVICE_TTL_MS = 60 * 24 * 60 * 60 * 1000;
 const MAX_CHAT_IMAGE_B64 = 200_000; // 約150KB
 const MAX_AVATAR_B64 = 40_000;      // 約30KB
 
+const SECURITY_HEADERS = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "no-referrer",
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
+};
 const json = (data, status = 200) =>
-  new Response(JSON.stringify(data), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8" },
-  });
+  new Response(JSON.stringify(data), { status, headers: SECURITY_HEADERS });
 const fail = (status, error, message) => json({ error, error_description: message }, status);
 
 export default {
@@ -53,6 +58,8 @@ async function route(req, env, ctx) {
   if (!me) return fail(401, "invalid_token", "ログインが必要です");
 
   if (p === "/v1/me" && m === "GET") return json({ uid: me.uid, name: me.name, avatarUpdatedAt: me.avatarUpdatedAt });
+  if (p === "/v1/me" && m === "PATCH") return patchMe(req, env, me);
+  if (p === "/v1/me/key" && m === "PUT") return putPublicKey(req, env, me);
   if (p === "/v1/me/avatar" && m === "PUT") return putAvatar(req, env, me);
   if (p === "/v1/chats" && m === "POST") return createChat(req, env, ctx, me);
   if (p === "/v1/sync" && m === "GET") return sync(url, env, me);
@@ -61,6 +68,7 @@ async function route(req, env, ctx) {
   if (p === "/v1/agora/token" && m === "GET") return agoraToken(url, env);
 
   let x;
+  if ((x = p.match(/^\/v1\/users\/([\w-]+)$/)) && m === "GET") return getUser(x[1], env);
   if ((x = p.match(/^\/v1\/users\/([\w-]+)\/avatar$/)) && m === "GET") return getAvatar(x[1], env);
   if ((x = p.match(/^\/v1\/events\/([\w-]+)\/ack$/)) && m === "POST") return ack(x[1], env, me);
   if ((x = p.match(/^\/v1\/chats\/([\w-]+)\/events$/)) && m === "POST") return postEvent(req, x[1], env, ctx, me);
@@ -203,7 +211,7 @@ async function postEvent(req, chatId, env, ctx, me) {
     chatId,
     senderId: me.uid,
     type: b.type,
-    text: str(b.text, 4000),
+    text: typeof b.text === "string" && b.text.length > 0 ? b.text : null,
     replyToId: str(b.replyToId, 64),
     replyPreview: str(b.replyPreview, 100),
     targetId: str(b.targetId, 64),
@@ -213,6 +221,7 @@ async function postEvent(req, chatId, env, ctx, me) {
   };
 
   if (b.type === "text" && !ev.text) return fail(400, "invalid_request", "本文がありません");
+  if (ev.text && ev.text.length > 8000) return fail(400, "too_large", "本文が長すぎます");
   if (b.type === "call" && !ev.text) return fail(400, "invalid_request", "通話チャンネルがありません");
 
   if (b.type === "image") {
@@ -308,7 +317,7 @@ function pushBody(ev) {
     case "image": return "画像が届きました";
     case "call": return "通話の招待があります";
     case "invite": return "チャットが始まりました";
-    default: return (ev.text || "").slice(0, 100);
+    default: return "新しいメッセージ";
   }
 }
 
@@ -406,6 +415,35 @@ async function cleanup(env) {
     env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(now),
     env.DB.prepare("DELETE FROM devices WHERE updated_at < ?").bind(now - DEVICE_TTL_MS),
   ]);
+}
+
+// ---------- プロフィール ----------
+
+// 名前変更（1〜20文字）
+async function patchMe(req, env, me) {
+  const b = await readJson(req);
+  const name = typeof b?.name === "string" ? b.name.trim() : "";
+  if (!name || name.length > 20) return fail(400, "invalid_request", "名前は1〜20文字で入力してください");
+  await env.DB.prepare("UPDATE users SET name = ? WHERE uid = ?").bind(name, me.uid).run();
+  return json({ ok: true, name });
+}
+
+// 友達の名前・アイコン更新時刻を取得（友達タブで使う）
+async function getUser(uid, env) {
+  const row = await env.DB.prepare("SELECT uid, name, avatar_updated_at, public_key FROM users WHERE uid = ?").bind(uid).first();
+  if (!row) return fail(404, "not_found", "ユーザーが見つかりません");
+  return json({ uid: row.uid, name: row.name, avatarUpdatedAt: row.avatar_updated_at, publicKey: row.public_key });
+}
+
+// 公開鍵の登録（X25519 の公開鍵は 32 バイト → base64 は 44 文字）
+async function putPublicKey(req, env, me) {
+  const b = await readJson(req);
+  const key = typeof b?.publicKey === "string" ? b.publicKey : "";
+  if (key.length !== 44 || !/^[A-Za-z0-9+/]{43}=$/.test(key)) {
+    return fail(400, "invalid_key", "公開鍵の形式が不正です");
+  }
+  await env.DB.prepare("UPDATE users SET public_key = ? WHERE uid = ?").bind(key, me.uid).run();
+  return json({ ok: true });
 }
 
 // ---------- 共通処理 ----------
