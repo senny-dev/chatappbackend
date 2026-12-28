@@ -7,7 +7,48 @@ ChatApp のバックエンド（Cloudflare Workers）です。Android アプリ�
 - 画像・アイコン・音声: Turso（base64 で保存。D1 はメタ情報のみ。R2 は使わない）
 - リアルタイム通知: Durable Objects（WebSocket）
 - 通知: FCM（HTTP v1 をサービスアカウントで直接呼び出し）
-- 仕様（API.md）は apiVersion 7
+- 仕様（API.md）は apiVersion 8
+
+## Turso と通知の設定（まとめて登録する）
+
+```bash
+npm install
+npx wrangler login
+npm run setup      # 値を聞かれる → 接続できることを確かめてから secret に登録
+npm run db:migrate
+npm run deploy
+```
+
+用意するもの：
+
+1. Turso のデータベース URL と、そのデータベースのトークン（[Turso](https://turso.tech/) の管理画面で作れます）
+2. Firebase コンソール → プロジェクトの設定 → サービス アカウント → 「新しい秘密鍵の生成」でダウンロードした `.json`
+
+最後に `https://<Worker の URL>/health?check=all` を開き、`"ok": true` を確かめます。
+秘密の値は、ダッシュボードの「テキスト」変数ではなく **secret** に入れてください（テキスト変数は、次の deploy で消えます）。
+
+## 画像・音声が送れないとき（Turso の設定）
+
+ブラウザで `https://<Worker の URL>/health?check=media` を開くと、原因が分かります。
+
+| `turso` / `d1` の値 | 直し方 |
+|---|---|
+| `not_configured` | 下の2つの secret を登録する |
+| `bad_url` / `unreachable` / `http` | `TURSO_URL` を入れ直す |
+| `auth` | `TURSO_AUTH_TOKEN` を作り直して入れ直す |
+| `d1: migration_required` | `npm run db:migrate` |
+
+Turso の値は、[Turso](https://turso.tech/) の CLI で作れます（ダッシュボードでも同じ値を確認できます）。
+
+```bash
+turso auth login
+turso db create chatapp-media              # 作成済みなら不要
+turso db show chatapp-media --url          # → TURSO_URL
+turso db tokens create chatapp-media       # → TURSO_AUTH_TOKEN
+npx wrangler secret put TURSO_URL          # 値を聞かれたら貼り付ける（引用符は付けない）
+npx wrangler secret put TURSO_AUTH_TOKEN
+npm run deploy
+```
 
 ## 環境
 
@@ -73,4 +114,3 @@ API_BASE=https://... npm run test:smoke   # デプロイ後の簡易確認
 - グループの名前の変更（`PATCH /v1/chats/{chatId}`）。変わると、メンバー全員に `sync` が届く
 - 通知のテスト（`POST /v1/me/test-push`）。FCM の応答（成功・未登録・エラー）を返す。`sendFcm` は応答を `{ status, httpStatus, detail }` で返す
 - 移行：`npm run db:migrate` で 0006 を適用する。既存のグループは、アイコン未設定（時刻 0）として扱われる
-by sennin

@@ -28,10 +28,51 @@ export async function sendFcm(env, fcmToken, data) {
   return { status: "error", httpStatus: res.status, detail: text.slice(0, 300) };
 }
 
-async function getAccessToken(env) {
-  if (cached && cached.exp > Date.now() + 60_000) return cached.token;
+// 設定の間違いを、直し方の分かる言葉にする（secret の値は、一部でも文に含めない）
+export class FcmConfigError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "FcmConfigError";
+    this.code = code; // not_configured | not_json | wrong_file | wrong_project | bad_key | auth
+  }
+}
 
-  const sa = JSON.parse(env.FCM_SERVICE_ACCOUNT);
+export function parseServiceAccount(env) {
+  const raw = String(env.FCM_SERVICE_ACCOUNT ?? "").replace(/^\uFEFF/, "").trim();
+  if (!raw) throw new FcmConfigError("not_configured", "FCM_SERVICE_ACCOUNT が未設定です");
+  let sa;
+  try {
+    sa = JSON.parse(raw);
+  } catch {
+    throw new FcmConfigError(
+      "not_json",
+      "FCM_SERVICE_ACCOUNT が JSON ではありません。Firebase の「サービスアカウント」で作った .json ファイルの中身を、{ から } まで全部入れてください"
+    );
+  }
+  if (sa?.type !== "service_account" || !sa.client_email || !sa.private_key) {
+    throw new FcmConfigError(
+      "wrong_file",
+      "FCM_SERVICE_ACCOUNT がサービスアカウントの鍵ではありません（google-services.json ではなく、秘密鍵の .json です）"
+    );
+  }
+  if (env.FCM_PROJECT_ID && sa.project_id !== env.FCM_PROJECT_ID) {
+    throw new FcmConfigError(
+      "wrong_project",
+      `サービスアカウントのプロジェクトが違います。${env.FCM_PROJECT_ID} の鍵を入れてください`
+    );
+  }
+  return sa;
+}
+
+// 設定が正しいかを、Google からアクセストークンを取って確かめる
+export async function checkFcm(env) {
+  await getAccessToken(env);
+}
+
+async function getAccessToken(env) {
+  const sa = parseServiceAccount(env);
+  if (cached && cached.exp > Date.now() + 60_000 && cached.email === sa.client_email) return cached.token;
+
   const now = Math.floor(Date.now() / 1000);
   const header = b64urlBytes(new TextEncoder().encode(JSON.stringify({ alg: "RS256", typ: "JWT" })));
   const claims = b64urlBytes(new TextEncoder().encode(JSON.stringify({
@@ -43,13 +84,18 @@ async function getAccessToken(env) {
   })));
   const input = `${header}.${claims}`;
 
-  const key = await crypto.subtle.importKey(
-    "pkcs8",
-    pemToDer(sa.private_key),
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
+  let key;
+  try {
+    key = await crypto.subtle.importKey(
+      "pkcs8",
+      pemToDer(sa.private_key),
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+  } catch {
+    throw new FcmConfigError("bad_key", "サービスアカウントの private_key が壊れています。鍵の .json を作り直してください");
+  }
   const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(input));
   const assertion = `${input}.${b64urlBytes(new Uint8Array(sig))}`;
 
@@ -61,9 +107,11 @@ async function getAccessToken(env) {
       assertion,
     }),
   });
-  if (!res.ok) throw new Error(`fcm token error ${res.status}`);
+  if (!res.ok) {
+    throw new FcmConfigError("auth", `Google が鍵を受け付けませんでした（HTTP ${res.status}）。鍵の .json を作り直してください`);
+  }
   const j = await res.json();
-  cached = { token: j.access_token, exp: Date.now() + j.expires_in * 1000 };
+  cached = { token: j.access_token, exp: Date.now() + j.expires_in * 1000, email: sa.client_email };
   return cached.token;
 }
 

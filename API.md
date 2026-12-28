@@ -1,4 +1,4 @@
-# lynk API 仕様（apiVersion 7）
+# lynk API 仕様（apiVersion 8）
 
 アプリとサーバーの間の契約です。サーバーを変えるときは、先にこの仕様を更新してください。
 
@@ -28,6 +28,14 @@
 | メソッド | パス | 認証 | 説明 |
 |---|---|---|---|
 | GET | `/health` | 不要 | `{ ok, service, apiVersion }` |
+| GET | `/health?check=all` | 不要 | 上に加えて `fcm`（通知の鍵）と `agora`（通話の証明書の形式）も確かめる |
+| GET | `/health?check=media` | 不要 | `{ ok, apiVersion, d1, turso, message? }`（保存先の診断。問題があれば 503） |
+
+### 保存先の診断と、設定の不備（v8）
+
+- `turso` は `ok` / `not_configured` / `bad_url` / `unreachable` / `auth` / `http` / `sql`。`d1` は `ok` / `migration_required`。
+- Turso が使えないとき、画像・音声・アイコンの API は `503`（`error` は `turso_<種類>`）を返し、`error_description` に直し方を書く。
+- D1 の表や列が足りないときは `503 migration_required`。
 
 ## 認証・ユーザー
 
@@ -215,6 +223,8 @@
 { "id": "<uuid>", "type": "image", "image": { "mime": "image/webp", "data": "<base64>" } }
 // voice（音声。mime が audio/mp4 など）
 { "id": "<uuid>", "type": "image", "image": { "mime": "audio/mp4", "data": "<base64>" } }
+// 通知を出さない本文（v8）。編集など。silent は type が text のときだけ有効
+{ "id": "<uuid>", "type": "text", "text": "e1:...", "silent": true }
 // reaction
 { "id": "<uuid>", "type": "reaction", "targetId": "<messageId>", "emoji": "👍", "action": "add" }
 // delete（自分のメッセージのみ）
@@ -288,6 +298,12 @@
 - 本文が8000文字を超えると `400 too_large` で拒否します（切り詰めはしません）。
 - 通知の本文は汎用文（「新しいメッセージ」）です。平文は含みません。
 - 画像の `data` は、端末で暗号化したバイト列を base64 にしたものです。`mime` は元の画像の形式です。
+
+## メッセージの編集・転送・削除（アプリ側の約束）
+
+- 編集：`type: "text"` の暗号文の中身を `{ "k": "edit", "id": "<元のメッセージID>", "t": "<新しい本文>" }` にして、`silent: true` で送る。受信側は、元のメッセージの送信者と一致するときだけ書き換える。
+- 転送：専用の API はない。端末が内容を読み出し、転送先の鍵で暗号化し直して、新しいメッセージとして送る。
+- 自分の画面から削除：サーバーには何も送らない。全員から削除：`type: "delete"`。
 
 ## 消えるメッセージ
 

@@ -5,31 +5,52 @@
 //   TURSO_URL         例: libsql://chatapp-media-yourorg.turso.io
 //   TURSO_AUTH_TOKEN  Turso のデータベース用トークン
 
+// Turso 側の失敗。code で原因を分けて、アプリに分かる言葉で返せるようにする
+export class TursoError extends Error {
+  constructor(code, message, detail = "") {
+    super(message);
+    this.name = "TursoError";
+    this.code = code; // not_configured | bad_url | unreachable | auth | http | sql
+    this.detail = detail; // ログ用（応答には含めない）
+  }
+}
+
 // 1リクエストで流す SQL の集まり。結果が1つでもエラーなら例外にする
 export async function tursoExec(env, statements) {
-  const endpoint = tursoEndpoint(env);
+  const { endpoint, token } = tursoConfig(env);
   const requests = statements.map((s) => ({
     type: "execute",
     stmt: { sql: s.sql, args: (s.args ?? []).map(toArg) },
   }));
   requests.push({ type: "close" });
 
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.TURSO_AUTH_TOKEN}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ requests }),
-  });
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ requests }),
+    });
+  } catch (e) {
+    throw new TursoError("unreachable", "メディア保存先（Turso）に接続できません。TURSO_URL を確認してください", String(e));
+  }
   if (!res.ok) {
-    throw new Error(`turso http ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    const detail = `turso http ${res.status}: ${(await res.text()).slice(0, 300)}`;
+    if (res.status === 401 || res.status === 403) {
+      throw new TursoError("auth", "メディア保存先（Turso）の認証に失敗しました。TURSO_AUTH_TOKEN を確認してください", detail);
+    }
+    throw new TursoError("http", `メディア保存先（Turso）がエラーを返しました（HTTP ${res.status}）。TURSO_URL を確認してください`, detail);
   }
 
-  const body = await res.json();
+  const body = await res.json().catch(() => null);
+  if (!body || !Array.isArray(body.results)) {
+    throw new TursoError("http", "メディア保存先（Turso）の応答が想定と違います。TURSO_URL を確認してください");
+  }
   const results = [];
-  for (const r of body.results ?? []) {
-    if (r.type === "error") throw new Error(`turso sql error: ${r.error?.message ?? "unknown"}`);
+  for (const r of body.results) {
+    if (r.type === "error") {
+      throw new TursoError("sql", "メディア保存先（Turso）で保存・読み出しに失敗しました", r.error?.message ?? "unknown");
+    }
     if (r.type === "ok" && r.response?.type === "execute") {
       results.push(decodeResult(r.response.result));
     }
@@ -44,17 +65,13 @@ export async function tursoFirst(env, sql, args = []) {
   return r.rows[0] ?? null;
 }
 
-// スキーマを一度だけ作る（同じ Worker の中では再実行しない）
-let schemaReady = null;
-export function ensureTursoSchema(env) {
-  if (!schemaReady) {
-    schemaReady = tursoExec(env, SCHEMA_SQL.map((sql) => ({ sql })))
-      .catch((e) => {
-        schemaReady = null; // 失敗したら次回また試す
-        throw e;
-      });
-  }
-  return schemaReady;
+// スキーマを作る（成功したら、同じ Worker の中では再実行しない）。
+// Workers では別のリクエストの通信（Promise）を待てないため、覚えるのは「済んだかどうか」だけ
+let schemaReady = false;
+export async function ensureTursoSchema(env) {
+  if (schemaReady) return;
+  await tursoExec(env, SCHEMA_SQL.map((sql) => ({ sql })));
+  schemaReady = true;
 }
 
 const SCHEMA_SQL = [
@@ -83,10 +100,22 @@ const SCHEMA_SQL = [
    )`,
 ];
 
-function tursoEndpoint(env) {
-  if (!env.TURSO_URL || !env.TURSO_AUTH_TOKEN) throw new Error("TURSO_URL / TURSO_AUTH_TOKEN が未設定です");
-  const base = env.TURSO_URL.replace(/^libsql:\/\//, "https://").replace(/\/+$/, "");
-  return `${base}/v2/pipeline`;
+// 設定値を整える（貼り付けたときに混ざりやすい、前後の空白・改行・引用符を取り除く）
+function clean(v) {
+  return String(v ?? "").trim().replace(/^["']+|["']+$/g, "").trim();
+}
+
+function tursoConfig(env) {
+  const url = clean(env.TURSO_URL);
+  const token = clean(env.TURSO_AUTH_TOKEN);
+  if (!url || !token) {
+    throw new TursoError("not_configured", "メディア保存先（Turso）が未設定です。TURSO_URL と TURSO_AUTH_TOKEN を設定してください");
+  }
+  if (!/^(libsql|https?):\/\//.test(url)) {
+    throw new TursoError("bad_url", "TURSO_URL の形式が違います（libsql:// か https:// で始まる値にしてください）");
+  }
+  const base = url.replace(/^libsql:\/\//, "https://").replace(/\/+$/, "");
+  return { endpoint: `${base}/v2/pipeline`, token };
 }
 
 // JS の値 → Turso の引数。整数は文字列で渡す仕様

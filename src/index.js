@@ -1,12 +1,12 @@
 import { verifySenninToken } from "./sennin.js";
-import { sendFcm } from "./fcm.js";
+import { sendFcm, checkFcm, FcmConfigError } from "./fcm.js";
 import { buildAgoraToken } from "./agora.js";
-import { tursoExec, tursoFirst, ensureTursoSchema } from "./turso.js";
+import { tursoExec, tursoFirst, ensureTursoSchema, TursoError } from "./turso.js";
 
 export { UserHub } from "./hub.js";
 
-// apiVersion 7：グループの名前・アイコン（作成時と後から変更）、テスト送信（仕様は API.md）
-const API_VERSION = 7;
+// apiVersion 8：保存先の診断、通知を出さない本文（編集など）（仕様は API.md）
+const API_VERSION = 8;
 const EVENT_TYPES = new Set(["text", "image", "call", "reaction", "delete"]);
 const PUSH_TYPES = new Set(["invite", "text", "image", "call"]);
 const IMAGE_MIME = new Set(["image/webp", "image/jpeg"]);
@@ -41,7 +41,12 @@ export default {
     try {
       return await route(req, env, ctx);
     } catch (e) {
-      console.error("unhandled", e);
+      console.error("unhandled", e, e?.detail ?? "");
+      // 原因が設定にあるときは、何を直せばよいかを返す（秘密の値は含めない）
+      if (e instanceof TursoError) return fail(503, `turso_${e.code}`, e.message);
+      if (/no such (table|column)|has no column/i.test(String(e?.message))) {
+        return fail(503, "migration_required", "データベースの更新が必要です。サーバーで npm run db:migrate を実行してください");
+      }
       return fail(500, "server_error", "サーバーエラーが発生しました");
     }
   },
@@ -57,6 +62,8 @@ async function route(req, env, ctx) {
   const m = req.method;
 
   if (p === "/health" && m === "GET") {
+    const check = url.searchParams.get("check");
+    if (check === "media" || check === "all") return checkSettings(env, check === "all");
     return json({ ok: true, service: "chatapp-api", apiVersion: API_VERSION });
   }
   if (p === "/v1/auth/login" && m === "POST") return login(req, env);
@@ -95,6 +102,46 @@ async function route(req, env, ctx) {
     return getChatImage(x[1], x[2], env, me);
   }
   return fail(404, "not_found", "見つかりません");
+}
+
+// ---------- 診断 ----------
+
+// 保存先（D1・Turso）が使えるかを、原因の種類だけで返す（ブラウザで開いて確かめられる）。
+// all のときは、通知（FCM）と通話（Agora）の設定も確かめる
+async function checkSettings(env, all) {
+  let d1 = "ok";
+  try {
+    await env.DB.prepare("SELECT media_mime FROM events LIMIT 1").first();
+    await env.DB.prepare("SELECT avatar_updated_at FROM chats LIMIT 1").first();
+  } catch (e) {
+    console.error("d1 check failed", e);
+    d1 = "migration_required";
+  }
+  let turso = "ok";
+  let message = "";
+  try {
+    await ensureTursoSchema(env);
+    await tursoFirst(env, "SELECT 1 AS ok");
+  } catch (e) {
+    console.error("turso check failed", e, e?.detail ?? "");
+    turso = e instanceof TursoError ? e.code : "error";
+    message = e instanceof TursoError ? e.message : "";
+  }
+  const extra = {};
+  if (all) {
+    extra.fcm = "ok";
+    try {
+      await checkFcm(env);
+    } catch (e) {
+      console.error("fcm check failed", e);
+      extra.fcm = e instanceof FcmConfigError ? e.code : "error";
+      if (e instanceof FcmConfigError) extra.fcmMessage = e.message;
+    }
+    const cert = String(env.AGORA_APP_CERT ?? "");
+    extra.agora = !cert ? "not_configured" : /^[0-9a-f]{32}$/i.test(cert) ? "ok" : "wrong_format";
+  }
+  const ok = d1 === "ok" && turso === "ok" && (!all || (extra.fcm === "ok" && extra.agora === "ok"));
+  return json({ ok, apiVersion: API_VERSION, d1, turso, ...(message ? { message } : {}), ...extra }, ok ? 200 : 503);
 }
 
 // ---------- 認証・ユーザー ----------
@@ -562,6 +609,8 @@ async function postEvent(req, chatId, env, ctx, me) {
     emoji: str(b.emoji, 32),
     action: null,
     image: null,
+    // true の本文は、プッシュ通知を出さない（メッセージの編集など）。同期の合図は送る
+    silent: b.type === "text" && b.silent === true,
   };
 
   if (b.type === "text" && !ev.text) return fail(400, "invalid_request", "本文がありません");
@@ -671,7 +720,7 @@ function publish(env, ctx, members, senderId, ev, title, bodyOverride) {
         .filter((uid) => uid !== senderId)
         .map(async (uid) => {
           await notifyUser(env, uid, "sync");
-          if (PUSH_TYPES.has(ev.type)) await pushToUser(env, uid, data);
+          if (PUSH_TYPES.has(ev.type) && !ev.silent) await pushToUser(env, uid, data);
         })
     )
   );

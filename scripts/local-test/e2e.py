@@ -14,7 +14,7 @@ def call(method, path, body=None, tok=None):
         return e.code, json.loads(e.read() or b"{}")
 
 def check(name, cond, extra=""):
-    results.append(cond)
+    results.append(bool(cond))
     print(("PASS " if cond else "FAIL ") + name + (" " + str(extra) if extra else ""))
 
 def b64(n): return base64.b64encode(os.urandom(n)).decode()
